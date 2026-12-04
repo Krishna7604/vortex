@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CHAPTER TITLE · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<!-- Copy to NN-<slug>.html, set data-chapter to its id in assets/chapters.js. See README.md. -->
+<body data-chapter="NN-slug">
+<main class="content">
+
+<div class="eyebrow">Chapter NN · GROUP · STEP</div>
+<h1>Title that names the idea</h1>
+<p class="lede">One or two sentences: what this step makes possible.</p>
+<div class="meta">
+  <span class="chip good">Built YYYY-MM-DD</span>
+  <span class="chip">N unit · N e2e passing</span>
+  <span class="chip accent">plans/FILE.md § STEP</span>
+</div>
+
+<div class="ask">
+  <p>“The user's own words that started this step.”</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was built</h2>
+<div class="built">
+  <div><b>Piece</b><p>What it does.</p></div>
+</div>
+
+<h2><span class="part">Part 1</span>The problem</h2>
+<p>A real scenario, and what hurts without this.</p>
+
+<h2><span class="part">Part 1</span>How it works</h2>
+<figure class="code" data-file="src/modules/…/file.ts" data-start="1">
+<script type="text/x-code">
+exact source lines
+</script>
+<ol class="notes">
+  <li data-line="1">What, why, what breaks without it.</li>
+</ol>
+</figure>
+
+<div class="flow">
+<script type="application/json">
+{ "title": "The flow", "lanes": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+  "steps": [{"from": "a", "to": "b", "label": "request", "title": "A calls B", "note": "Why."}] }
+</script>
+</div>
+
+<h2>Trade-offs and limits</h2>
+<ul><li>…</li></ul>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>Question?</summary><div>Answer.</div></details>
+
+<h2>Where to read more</h2>
+<ul><li><a href="../../plans/README.md">plans/</a></li></ul>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

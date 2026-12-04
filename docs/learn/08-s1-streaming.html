@@ -1,0 +1,1078 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S1 Streaming · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<body data-chapter="08-s1">
+<main class="content">
+
+<div class="eyebrow">Chapter 08 · Stream agents · S1</div>
+<h1>S1: streaming, from the model to the browser</h1>
+<p class="lede">A run can now deliver its answer word by word: the model streams to Vortex, Vortex streams Server-Sent Events to MailMole, and MailMole streams its own events to the browser. The thread summary got its live typing back.</p>
+<div class="meta">
+  <span class="chip good">Built 2026-11-21</span>
+  <span class="chip">Vortex 97 unit · 83 e2e · MailMole 142 passing</span>
+  <span class="chip">migration 0004_agent_delivery_and_cancelled</span>
+  <span class="chip accent">plans/stream-agents.md § Streaming, § S1</span>
+</div>
+
+<div class="ask">
+  <p>“…those sessions and chat history will needs to be stored in the vortex , and should return the streamable as well…”</p>
+  <p class="small muted" style="font-style:normal">From the stream-agents request (2026-11-21, <a href="07-stream-plan.html">chapter 07</a>). S1 is step one of that plan, piloted on the thread summary, which had lost its word-by-word display when it moved to Vortex (<a href="06-mailmole-migration.html">chapter 06</a>, decision #3: “no streaming for now”). Afterwards you asked “till that what you done in that”, and the answer was: only S1 is done; this chapter is that answer, expanded.</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was built</h2>
+<div class="built">
+  <div><b><code>delivery</code> on agents</b><p><code>"response"</code> (default, one JSON answer) or <code>"stream"</code>. Stream needs <code>outputMode: TEXT</code>. Migration 0004 adds the column and the run status <code>CANCELLED</code>.</p></div>
+  <div><b>Gateway <code>completeStream()</code></b><p>Bedrock <code>converse-stream</code> and OpenAI-compatible SSE. Falls back to the next provider only <strong>before</strong> the first byte; after that a failure is <code>stream_broken</code>.</p></div>
+  <div><b>Run events + <code>SseEmitter</code></b><p><code>run.started</code> → <code>text.delta</code>… → <code>run.completed</code>, plus <code>text.reset</code> and <code>error</code>. <code>: ping</code> every 15 s.</p></div>
+  <div><b>Reasoning filter</b><p>Hides <code>&lt;thinking&gt;…&lt;/thinking&gt;</code> live, even when a tag is split across two chunks.</p></div>
+  <div><b>One route, two modes</b><p><code>POST /v1/runs</code> answers JSON as before; with <code>Accept: text/event-stream</code> it streams. Closing the connection cancels the run.</p></div>
+  <div><b>MailMole proxy</b><p><code>VortexClient.streamRun()</code> translates Vortex events into MailMole’s own <code>text</code> / <code>reset</code>; the summary route streams them to the browser and caches only the final validated answer.</p></div>
+</div>
+<div class="stats">
+  <div class="stat"><b>1.1 s</b><span>first text in the browser (was ~3 s, all at once)</span></div>
+  <div class="stat"><b>25</b><span>events for one real summary through MailMole</span></div>
+  <div class="stat"><b>15 s</b><span>keep-alive ping interval</span></div>
+  <div class="stat"><b>0.4 s</b><span>browser closed → run 286 <code>CANCELLED</code></span></div>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 1</span>The problem</h2>
+<p>A thread summary takes the model 2 to 4 seconds to write. Before the migration, MailMole streamed it from its own LLM layer, so words appeared after a fraction of a second. When the summarizer moved to Vortex (chapter 06), Vortex runs could only answer with <b>one JSON response at the end</b>, so the panel sat empty for ~3 s and then the whole summary appeared at once.</p>
+<div class="tabs">
+  <section data-tab="Before S1 (one response)">
+    <pre class="plain">t=0.0s  browser asks for a summary
+t=0.0s  ………………………… (spinner)
+t=3.0s  "- Ravi asks for the Q3 invoice by Friday [1]
+         - He attached last quarter's numbers [2]
+         - Action: send the invoice"            ← everything at once</pre>
+    <p>Nothing is wrong with the result. But a 3 s blank panel feels broken, and the chat in the stream-agents plan (<a href="07-stream-plan.html">chapter 07</a>) would feel worse: several seconds of nothing on every message.</p>
+  </section>
+  <section data-tab="After S1 (streamed)">
+    <pre class="plain">t=0.0s  browser asks for a summary
+t=1.1s  "- Ravi asks"
+t=1.2s  "- Ravi asks for the Q3 invoice"
+t=1.3s  "- Ravi asks for the Q3 invoice by Friday [1]"
+ …      (~20 small pieces)
+t=2.6s  done, final validated text cached</pre>
+    <p>Total time is about the same. What changes is <b>time to first word</b>, which is what users perceive as speed.</p>
+  </section>
+</div>
+
+<h2><span class="part">Part 1</span>Server-Sent Events, briefly</h2>
+<p>To stream, the server must be able to send <b>several pieces over time in reply to one request</b>. Plain HTTP request/response sends one body. There are three common ways around that:</p>
+<div class="table-wrap"><table>
+  <tr><th></th><th>Polling</th><th>Server-Sent Events (SSE)</th><th>WebSocket</th></tr>
+  <tr><td>Shape</td><td>Client asks “anything new?” every N ms</td><td>One HTTP response that stays open; the server writes events into it</td><td>HTTP upgrade to a separate, two-way protocol</td></tr>
+  <tr><td>Direction</td><td>client pulls</td><td>server → client only</td><td>both ways, any time</td></tr>
+  <tr><td>Latency</td><td>up to N ms late; wasted requests</td><td>as soon as written</td><td>as soon as written</td></tr>
+  <tr><td>Infra</td><td>trivial</td><td>plain HTTP: same auth headers, proxies, nginx (turn buffering off)</td><td>needs upgrade support through every proxy; own auth story</td></tr>
+  <tr><td>Fits “one run = one request”?</td><td>no (needs a job id + storage)</td><td><b>yes</b>: the response <i>is</i> the run; closing it cancels the run</td><td>overkill: we never need client → server messages mid-run</td></tr>
+</table></div>
+<p>SSE is just a text format inside a normal HTTP response with <code>Content-Type: text/event-stream</code>. Each event is one or more <code>field: value</code> lines, ended by a <b>blank line</b>. A line starting with <code>:</code> is a comment. Vortex uses only <code>data:</code> (one JSON object per event) and comments for pings. This is literally what goes over the wire for a streamed run:</p>
+<pre class="plain">HTTP/1.1 200 OK
+content-type: text/event-stream; charset=utf-8
+cache-control: no-cache, no-transform
+x-accel-buffering: no
+
+data: {"type":"run.started","runId":284,"agent":"mailmole.thread-summarizer","revision":3}
+
+data: {"type":"text.delta","text":"- Ravi asks"}
+
+data: {"type":"text.delta","text":" for the Q3 invoice by Friday [1]"}
+
+: ping
+
+data: {"type":"run.completed","runId":284,"status":"SUCCEEDED","output":"- Ravi asks for…","usage":{…},"ms":2010}
+</pre>
+<div class="callout"><span class="t">Why not the browser’s <code>EventSource</code>?</span><code>EventSource</code> is the built-in SSE client, but it can only send <code>GET</code> with no body and no custom headers. The summary route is a <code>POST</code> with a JWT, so MailMole’s frontend uses <code>fetch()</code> and reads <code>response.body</code> as a stream, parsing frames itself (the code says so: “EventSource can't POST, so clients use fetch + reader”). The same is true for MailMole reading Vortex: Node’s <code>fetch</code> + a reader. You also lose <code>EventSource</code>’s automatic reconnect, which we don’t want anyway: a reconnect would start a second run.</div>
+
+<h3>Chunks are not frames</h3>
+<p>TCP delivers bytes in chunks that have nothing to do with where events end. One <code>read()</code> can return half an event, or three and a half. So every SSE reader keeps a buffer and only parses up to the last <code>\n\n</code>. Try it: the lab below runs the same loop as <code>VortexClient.streamRun</code> over chunks you choose.</p>
+
+<div class="card" id="sse-lab">
+  <h3 style="margin-top:0">Try it: split a stream into chunks</h3>
+  <p class="small muted">Each line below is one <code>read()</code> result. <code>\n</code> means a newline byte. Move the split points and watch which events come out, and when.</p>
+  <textarea id="sse-in" class="search" rows="7" spellcheck="false" style="font:12.5px/1.5 var(--mono)">data: {"type":"run.started","runId":284}\n\ndata: {"type":"text.de
+lta","text":"- Ravi asks"}\n
+\n: ping\n\ndata: {"type":"text.delta","text":" for the invoice"}\n\ndata: {"type":"run.comp
+leted","status":"SUCCEEDED","output":"- Ravi asks for the invoice"}\n\n</textarea>
+  <div id="sse-out" style="margin-top:12px"></div>
+</div>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const e = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  function run() {
+    const chunks = $('sse-in').value.split('\n').map((c) => c.replace(/\\n/g, '\n'));
+    let buf = ''; const rows = [];
+    chunks.forEach((chunk, n) => {
+      buf += chunk; const got = [];
+      let i;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const line = buf.slice(0, i).split('\n').find((l) => l.startsWith('data:'));
+        buf = buf.slice(i + 2);
+        if (!line) { got.push('<span class="muted">(comment / ping skipped)</span>'); continue; }
+        try { const ev = JSON.parse(line.slice(5).trim());
+          const mm = ev.type === 'text.delta' ? `→ MailMole <code>text</code> “${e(ev.text)}”` : ev.type === 'text.reset' ? '→ MailMole <code>reset</code>' : ev.type === 'run.completed' ? `→ <code>done</code> (${e(ev.status)})` : ev.type === 'error' ? '→ <code>done</code> UNAVAILABLE' : '→ ignored';
+          got.push(`<code>${e(ev.type)}</code> ${mm}`);
+        } catch (x) { got.push('<span style="color:var(--bad,#c33)">JSON.parse failed: ' + e(x.message) + '</span>'); }
+      }
+      rows.push(`<tr><td>read ${n + 1}</td><td>${got.length ? got.join('<br>') : '<span class="muted">nothing complete yet</span>'}</td><td><code>${e(JSON.stringify(buf))}</code></td></tr>`);
+    });
+    $('sse-out').innerHTML = '<div class="table-wrap"><table><tr><th>chunk</th><th>events parsed</th><th>left in buffer</th></tr>' + rows.join('') + '</table></div>';
+  }
+  $('sse-in').addEventListener('input', run); run();
+})();
+</script>
+
+<h2><span class="part">Part 1</span>The mental model: one stream, translated once</h2>
+<p>There are really <b>three</b> streams chained together, each in its own format, and each hop can cancel the one behind it.</p>
+<div class="map" data-hint="Click a box. Follow one word from the model to the screen.">
+  <div class="map-grid">
+    <div class="map-label">Browser</div>
+    <div class="map-row">
+      <button class="node app">ThreadChatView<small>fetch + reader</small><span class="info"><p>Reads MailMole’s SSE: <code>text</code> appends, <code>reset</code> clears, <code>cached</code> shows a stored summary, <code>error</code> shows an error. It has no idea Vortex exists (D4).</p></span></button>
+    </div>
+    <div class="map-arrow">▲ MailMole events: {type:"text"} · {type:"reset"} · {type:"error"}</div>
+    <div class="map-label">MailMole backend</div>
+    <div class="map-row">
+      <button class="node app new">POST /threads/:id/summarize<small>SSE route</small><span class="info"><p>Writes <code>data: {json}\n\n</code> for each event from <code>AiSummarizeService</code>. On <code>close</code> it aborts an <code>AbortController</code>, which reaches Vortex.</p></span></button>
+      <button class="node app new">VortexClient.streamRun<small>the translator</small><span class="info"><p>Calls Vortex with <code>Accept: text/event-stream</code>, parses frames, and yields MailMole-side events. Vortex event names never leave this function.</p></span></button>
+    </div>
+    <div class="map-arrow">▲ Vortex events: run.started · text.delta · text.reset · run.completed · error · : ping</div>
+    <div class="map-label">Vortex</div>
+    <div class="map-row">
+      <button class="node core new">RunsController<small>Accept header picks the mode</small><span class="info"><p>Same route as JSON runs. Creates an <code>SseEmitter</code> only for SSE callers, and an <code>AbortController</code> for both.</p></span></button>
+      <button class="node core">RuntimeService.execute<small>the same pipeline</small><span class="info"><p>Inputs, guard, prompt, model loop, validation, finish: unchanged. With an emitter it calls <code>completeStream</code> and emits events; without one, nothing extra happens.</p></span></button>
+      <button class="node core new">ReasoningFilter<small>hides &lt;thinking&gt;</small><span class="info"><p>Sits between the gateway’s <code>onText</code> and the emitter. Holds back anything that might be the start of a reasoning tag.</p></span></button>
+    </div>
+    <div class="map-arrow">▲ text pieces via onText(t)</div>
+    <div class="map-row">
+      <button class="node core new">LlmGateway.completeStream<small>no fallback after byte 1</small><span class="info"><p>Tries providers in order like <code>complete()</code>, but only until something was emitted. Providers that can’t stream are emulated: one answer, one chunk.</p></span></button>
+    </div>
+    <div class="map-arrow">▲ provider stream (OpenAI SSE · AWS binary event-stream)</div>
+    <div class="map-row">
+      <button class="node ext">Bedrock / OpenAI-compatible<small>model</small><span class="info"><p>OpenAI-compatible: <code>stream: true</code>, <code>data: {chunk}</code> lines, <code>data: [DONE]</code>. Bedrock: <code>converse-stream</code>, binary frames (<code>u32 total_len | u32 headers_len | crc | headers | payload | crc</code>), parsed by <code>event-stream.ts</code>, ported from MailMole.</p></span></button>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 2</span>Vortex: the events</h2>
+<p>The contract is one TypeScript union. Everything that can appear in a run stream is listed here, and product backends translate it.</p>
+<figure class="code" data-file="src/modules/runtime/types/run-events.types.ts" data-start="7">
+<script type="text/x-code">
+export type RunEvent =
+  | { type: 'run.started'; runId: number | null; agent: string; revision: number }
+  | { type: 'text.delta'; text: string }
+  /** Text already streamed was rejected and will be regenerated, or turned out to precede tool/agent calls: discard it. */
+  | { type: 'text.reset' }
+  /** The model called a tool (`name` = the name it was given, `exposeAs`). */
+  | { type: 'tool.started'; callId: string; name: string }
+  | { type: 'tool.finished'; callId: string; name: string; ok: boolean; code?: string; ms: number }
+  /** The model called another agent; it runs as a sub-run (its own run row, parentRunId set). */
+  | { type: 'agent.started'; callId: string; name: string; agent: string }
+  | { type: 'agent.finished'; callId: string; name: string; agent: string; status: RunStatus; runId: number | null; ms: number }
+  /** A surfaced call result for the client to render (after its tool.finished / agent.finished). */
+  | ({ type: 'artifact' } & Artifact)
+  | {
+      type: 'run.completed';
+      runId: number | null;
+      status: RunStatus;
+      output: unknown;
+      failReason?: string;
+      usage: { promptTokens: number; completionTokens: number; provider: string | null; model: string | null };
+      ms: number;
+    }
+  | { type: 'error'; code: string; message: string };
+
+export interface RunEmitter {
+  emit(event: RunEvent): void;
+}
+</script>
+<ol class="notes">
+  <li data-line="8">Always first. <code>runId</code> is the <code>agent_runs</code> row; <code>revision</code> tells you which version of the definition answered.</li>
+  <li data-line="9">The streamed answer, in pieces. Already passed through the reasoning filter. A piece can be one character or a whole sentence; the client just appends.</li>
+  <li data-line="11"><b>“Forget what I sent.”</b> In S1 this meant: the answer failed validation and a retry is coming. S2 added a second reason (text written before the model decided to call a tool). Without it, the screen would show a rejected answer followed by the retry.</li>
+  <li data-line="13">Tool and agent events came in <b>S2</b> (agents calling agents), artifacts (line 19) in <b>S4</b>. The S1 summarizer has no callables, so it never sends them. Shown here because this is the file as it is now.</li>
+  <li data-line="20">Always last on success or a handled failure. Same fields as the JSON response. <code>output</code> is the <b>validated final</b> text: the thing to cache.</li>
+  <li data-line="29">Only for an unexpected server error <i>after</i> the stream started (no <code>run.completed</code> follows). Errors before it starts are normal HTTP JSON errors.</li>
+  <li data-line="31">The runtime depends on this tiny interface, not on HTTP. Anything with <code>emit()</code> can receive a run: an SSE writer, a test collector, or (S3) a session’s turn stream.</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 2</span>Vortex: one route, two modes</h2>
+<figure class="code" data-file="src/modules/runtime/controllers/runs.controller.ts" data-start="23">
+<script type="text/x-code">
+  /**
+   * Runs an agent. Always 200 once the run starts: the outcome is in `status`.
+   * With `Accept: text/event-stream` (agents with delivery 'stream'), the run is delivered as
+   * server-sent events. Closing the connection cancels the run in both modes.
+   */
+  @Post()
+  async run(
+    @CurrentClient() client: AuthenticatedClient,
+    @Body(new ZodValidationPipe(runBody)) body: RunBody,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    // Either way, the caller going away cancels the run (stops model and tool calls, status CANCELLED).
+    const abort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abort.abort();
+    });
+    if (!String(req.headers.accept ?? '').includes('text/event-stream')) {
+      const result = await this.runtime.run(client, body, abort.signal);
+      if (!res.writableEnded && !abort.signal.aborted) res.status(200).json(result);
+      return;
+    }
+    const emitter = new SseEmitter(res);
+    try {
+      await this.runtime.runStream(client, body, emitter, abort.signal);
+    } catch (e) {
+      // Before the stream started: let the exception filter send the normal JSON error.
+      if (!emitter.started) throw e;
+      emitter.emit({ type: 'error', code: 'INTERNAL', message: 'Internal error' });
+    } finally {
+      if (emitter.started) emitter.end();
+    }
+  }
+</script>
+<ol class="notes">
+  <li data-line="36">One <code>AbortController</code> per request. Its <code>signal</code> is passed to the runtime, which passes it to the gateway, tool calls and (S2) sub-runs. Abort it, and everything below stops.</li>
+  <li data-line="37"><code>'close'</code> fires when the connection closes for <b>any</b> reason. <code>writableEnded</code> tells the two apart: if we already finished writing, it’s a normal close; if not, the caller left early → abort.</li>
+  <li data-line="40">The mode is chosen by the standard HTTP <code>Accept</code> header, not a new route or a <code>stream: true</code> body flag (the migration plan had sketched that). Same body, same validation, same auth.</li>
+  <li data-line="42">JSON mode: if the caller already left, don’t write. Cancellation for plain JSON runs was added later (S3), found while explaining S2.</li>
+  <li data-line="45">SSE mode: the emitter wraps the Express response. Nothing is written yet (see <code>SseEmitter</code>).</li>
+  <li data-line="50"><b>The important trick.</b> If the runtime throws <i>before</i> the first event (unknown agent 404, bad inputs 400, not a streaming agent 406), no SSE headers have gone out, so rethrowing lets Nest’s exception filter send the normal JSON error. The caller can branch on status code as usual.</li>
+  <li data-line="51">After the stream started, the HTTP status is already 200 and can’t change. The only way to report a problem is an event. No internals leak: just <code>INTERNAL</code>.</li>
+  <li data-line="53">Ends the response and stops the ping timer.</li>
+</ol>
+</figure>
+
+<h3>The SSE writer</h3>
+<figure class="code" data-file="src/modules/runtime/services/sse-emitter.ts" data-start="4">
+<script type="text/x-code">
+const PING_MS = 15_000;
+
+// Writes run events as server-sent events. Headers are sent lazily on the first event, so
+// errors before the run starts (400/403/404) still go out as normal JSON responses.
+// Generic over the event union: runs send RunEvent, sessions send their turn events.
+export class SseEmitter<E extends { type: string } = RunEvent> {
+  private ping?: NodeJS.Timeout;
+
+  constructor(private readonly res: Response) {}
+
+  get started(): boolean {
+    return this.res.headersSent;
+  }
+
+  emit(event: E): void {
+    if (this.res.writableEnded) return;
+    if (!this.res.headersSent) {
+      this.res.status(200);
+      this.res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+      this.res.setHeader('cache-control', 'no-cache, no-transform');
+      this.res.setHeader('connection', 'keep-alive');
+      this.res.setHeader('x-accel-buffering', 'no'); // nginx: don't buffer
+      this.res.flushHeaders();
+      // Comment lines keep proxies from closing an idle stream during slow tool calls.
+      this.ping = setInterval(() => this.res.write(': ping\n\n'), PING_MS);
+    }
+    this.res.write(`data: ${JSON.stringify(event)}\n\n`);
+  }
+
+  end(): void {
+    if (this.ping) clearInterval(this.ping);
+    if (!this.res.writableEnded) this.res.end();
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="4">15 s is under common idle timeouts (nginx defaults to 60 s, many load balancers 30–60 s). Mostly matters later, when a slow tool call means no text for a while.</li>
+  <li data-line="9">Generic over the event type. In S1 it only sent <code>RunEvent</code>; S3 made it generic so session turns (<code>turn.started</code> / <code>turn.completed</code>) reuse the same writer.</li>
+  <li data-line="14">The controller asks this to decide “JSON error or error event?” (line 50 above). <code>headersSent</code> is Express’s own flag.</li>
+  <li data-line="19">The caller may have gone away; writing to an ended response would throw.</li>
+  <li data-line="20"><b>Lazy headers.</b> The 200 and the SSE headers are sent with the first event, not when the emitter is created. That’s what makes errors before <code>run.started</code> plain JSON.</li>
+  <li data-line="23"><code>no-transform</code> stops proxies from compressing or rewriting the body, which would buffer it.</li>
+  <li data-line="25">nginx buffers responses by default, which would turn a stream back into one blob. This header switches buffering off for this response.</li>
+  <li data-line="26">Sends status + headers now, so the client’s <code>fetch()</code> resolves and it can start reading.</li>
+  <li data-line="28">A comment line (<code>:</code>). SSE readers ignore it; proxies see traffic and keep the connection open. <code>VortexClient</code> skips it explicitly.</li>
+  <li data-line="30">The whole SSE format Vortex uses: <code>data: </code> + one-line JSON + blank line. <code>JSON.stringify</code> never emits raw newlines (they become <code>\n</code> inside strings), so one event is always exactly one <code>data:</code> line.</li>
+  <li data-line="34">Without clearing the interval, a finished request would keep a timer alive forever (and write to a closed response).</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 2</span>Emitter and sink: two outputs of one run</h2>
+<p><code>RuntimeService.execute()</code> was already shaped around a <b>sink</b> before S1: an object that <b>records</b> the run. S1 added a second, independent output, the <b>emitter</b>, which <b>delivers</b> it live. Keeping them separate is what let streaming be added without a second runtime.</p>
+<div class="table-wrap"><table>
+  <tr><th></th><th>Sink (<code>RunSink</code>)</th><th>Emitter (<code>RunEmitter</code>)</th></tr>
+  <tr><td>Job</td><td>Record what happened (metadata)</td><td>Deliver what is happening (content)</td></tr>
+  <tr><td>Implementations</td><td><code>DbRunSink</code> (real runs: <code>agent_runs</code> + steps, never content) · <code>TraceRunSink</code> (admin dry-run: everything, nothing written)</td><td><code>SseEmitter</code> (HTTP) · none (JSON runs) · test collectors · session turn stream (S3)</td></tr>
+  <tr><td>Always present?</td><td>Yes</td><td>Only when the caller asked for a stream</td></tr>
+  <tr><td>Sees content?</td><td>No (DB) / yes (dry-run trace)</td><td>Yes: it’s the answer itself</td></tr>
+</table></div>
+<figure class="code" data-file="src/modules/runtime/types/runtime.types.ts" data-start="62">
+<script type="text/x-code">
+export interface RunSink {
+  start(meta: RunStartMeta): Promise<number | null>;
+  /** Sink for a sub-run (an agent this run calls). */
+  child(agentKey: string): RunSink;
+  step(step: StepRecord): Promise<void>;
+  finish(result: Omit<RunResult, 'agent' | 'output' | 'runId'>): Promise<void>;
+  /** Dry-run only: content for debugging (resolved inputs, prompt, raw answers). No-op for real runs. */
+  trace(key: string, value: unknown): void;
+}
+</script>
+<ol class="notes">
+  <li data-line="63"><code>start</code> creates the run row and returns its id (<code>null</code> for a dry run).</li>
+  <li data-line="65">Added in S2: a sub-run gets its own sink (its own row, linked by <code>parent_run_id</code>).</li>
+  <li data-line="66">One row per LLM call, tool call, guard or validation step: kind, ok, code, ms, bytes. Never the text.</li>
+  <li data-line="69">The only place content can go, and only in a dry run (the DB sink’s <code>trace()</code> is a no-op).</li>
+</ol>
+</figure>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="84">
+<script type="text/x-code">
+  /** `signal`: the caller went away (connection closed) → the run stops with status CANCELLED. */
+  run(caller: Caller, req: RunRequest, signal?: AbortSignal): Promise<RunResult> {
+    return this.execute(caller, req, new DbRunSink(this.db), { signal });
+  }
+
+  /**
+   * Same run, delivered as events: run.started, text.delta…, run.completed. Only for agents with
+   * delivery 'stream'. `signal` aborts everything (client disconnected) → status CANCELLED.
+   * Errors before the run starts (400/403/404/406) are thrown, so they can still be plain JSON.
+   */
+  runStream(caller: Caller, req: RunRequest, emitter: RunEmitter, signal?: AbortSignal): Promise<RunResult> {
+    return this.execute(caller, req, new DbRunSink(this.db), { emitter, signal });
+  }
+</script>
+<ol class="notes">
+  <li data-line="86">JSON run: DB sink, no emitter. Exactly what existed before S1, plus the <code>signal</code>.</li>
+  <li data-line="95">Streamed run: the <b>same</b> <code>execute()</code> with an emitter. Inside, every <code>emitter?.emit(…)</code> is a no-op when there’s no emitter, so there is one code path, not two.</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 2</span>Inside the run: start and finish</h2>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="149">
+<script type="text/x-code">
+    emitter?.emit({ type: 'run.started', runId, agent: agent.key, revision: agent.revision });
+
+    const artifacts: Artifact[] = [];
+    const finish = async (status: RunStatus, output: unknown, failReason?: string): Promise<RunResult> => {
+      const result: RunResult = {
+        runId,
+        status,
+        output,
+        ...(failReason ? { failReason } : {}),
+        ...base,
+        usage,
+        ms: Date.now() - started,
+        ...(artifacts.length ? { artifacts } : {}),
+      };
+      await sink.finish(result);
+      emitter?.emit({ type: 'run.completed', runId, status, output, ...(failReason ? { failReason } : {}), usage, ms: result.ms });
+      return result;
+    };
+    const cancelled = () => finish('CANCELLED', agent.fallbackOutput, 'cancelled');
+</script>
+<ol class="notes">
+  <li data-line="149">Emitted right after the run row exists, and after static input validation (which throws 400 before this point). This is the first byte of the SSE response.</li>
+  <li data-line="152"><code>finish</code> is the single exit of a started run: every status goes through here, so the stream always ends with <code>run.completed</code>.</li>
+  <li data-line="163">Record first, then announce. A client that receives <code>run.completed</code> can immediately <code>GET /v1/runs/:id</code> and see the final row.</li>
+  <li data-line="164">The same values as the JSON response. <code>output</code> is the fallback when the status isn’t <code>SUCCEEDED</code>.</li>
+  <li data-line="167">New in S1: <code>CANCELLED</code> (added to the <code>run_status</code> enum by migration 0004), with the agent’s fallback as output and <code>failReason: "cancelled"</code>. Nobody reads that output (the caller is gone), but the run row is honest about what happened.</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 2</span>Inside the run: streaming the model’s text</h2>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="238">
+<script type="text/x-code">
+      // Streaming: visible text goes out as it's generated, with reasoning blocks filtered live.
+      let filter = new ReasoningFilter();
+      let streamedText = false;
+      const onText = (t: string) => {
+        const visible = filter.push(t);
+        if (visible) {
+          streamedText = true;
+          emitter!.emit({ type: 'text.delta', text: visible });
+        }
+      };
+
+      for (;;) {
+        if (signal?.aborted) return await cancelled();
+        let res;
+        try {
+          const llmReq = {
+            messages,
+            json: agent.outputMode === 'JSON',
+            tools: toolSpecs.length ? toolSpecs : undefined,
+            provider: model.provider as LlmProviderName | undefined,
+            model: model.model,
+            temperature: model.temperature,
+            maxTokens: model.maxTokens,
+            deadline,
+            signal,
+          };
+          res = emitter ? await this.gateway.completeStream(llmReq, onText) : await this.gateway.complete(llmReq);
+          if (emitter) {
+            const rest = filter.flush();
+            if (rest) {
+              streamedText = true;
+              emitter.emit({ type: 'text.delta', text: rest });
+            }
+          }
+        } catch (e) {
+          if (e instanceof LlmAbortedError || signal?.aborted) return await cancelled();
+          if (e instanceof LlmStreamBrokenError) {
+            await sink.step({ kind: 'LLM_CALL', name: e.provider, ok: false, code: 'STREAM_BROKEN' });
+            return await finish('FAILED', agent.fallbackOutput, 'stream_broken');
+          }
+          if (!(e instanceof LlmUnavailableError)) throw e;
+          await sink.step({ kind: 'LLM_CALL', name: e.attempts.map((a) => a.provider).join('|') || 'none', ok: false, code: 'LLM_UNAVAILABLE' });
+          sink.trace('llmErrors', e.attempts);
+          return await finish('FAILED', agent.fallbackOutput, Date.now() >= deadline ? 'timeout' : 'llm_unavailable');
+        }
+</script>
+<ol class="notes">
+  <li data-line="239">A fresh filter per model call (<code>let</code>, because it’s replaced after a reset). Its state is “am I inside a <code>&lt;thinking&gt;</code> block right now?”.</li>
+  <li data-line="241"><code>onText</code> is the callback the gateway calls for every piece the provider sends. The <code>!</code> on <code>emitter</code> is safe: <code>onText</code> is only passed when there is an emitter (line 264).</li>
+  <li data-line="242">The filter may return <code>''</code> (everything held back or hidden). Only non-empty text becomes an event, and <code>streamedText</code> remembers that the client has something on screen.</li>
+  <li data-line="250">Checked before each model call: if the caller left between steps, stop now.</li>
+  <li data-line="262">The abort signal goes into the provider’s <code>fetch</code>. Aborting cancels the HTTP request to Bedrock: we stop paying for tokens nobody will read.</li>
+  <li data-line="264"><b>The only branch between modes.</b> Both calls return the same <code>CompleteResult</code> (full text, tool calls, usage), so everything after this line (validation, retries, usage, steps) is shared.</li>
+  <li data-line="266">At the end of the model’s output, release anything the filter was holding back (e.g. a trailing <code>&lt;</code> that turned out not to be a tag).</li>
+  <li data-line="273">Caller gone → <code>CANCELLED</code>, not <code>FAILED</code>. Checked first because an aborted fetch also looks like a network error.</li>
+  <li data-line="274">The provider broke <i>after</i> text was shown. No retry, no fallback: the run fails with <code>stream_broken</code> and the client gets <code>run.completed</code> with the fallback.</li>
+  <li data-line="281">Same as JSON runs: every provider failed (before any byte) → <code>llm_unavailable</code>, or <code>timeout</code> if the deadline passed.</li>
+</ol>
+</figure>
+
+<h3>The gateway rule: no fallback after the first byte</h3>
+<figure class="code" data-file="src/modules/gateway/services/llm-gateway.service.ts" data-start="133">
+<script type="text/x-code">
+  async completeStream(req: CompleteRequest, onText: (text: string) => void): Promise<CompleteResult> {
+    const needTools = Boolean(req.tools?.length);
+    const chain = this.chain(req.provider, needTools);
+    const attempts: { provider: string; error: string; ms: number }[] = [];
+    if (chain.length === 0) {
+      throw new LlmUnavailableError(needTools ? 'No configured LLM provider supports tool calling' : 'No LLM provider is configured and allowed', attempts);
+    }
+    for (const provider of chain) {
+      const remaining = req.deadline - Date.now();
+      if (remaining <= 0) break;
+      const started = Date.now();
+      let emitted = false;
+      const relay = (t: string) => {
+        if (!t) return;
+        emitted = true;
+        onText(t);
+      };
+      const preq = {
+        messages: req.messages,
+        json: req.json,
+        tools: req.tools,
+        model: req.model ?? provider.defaultModel,
+        temperature: req.temperature ?? LLM_DEFAULT_TEMPERATURE,
+        maxTokens: req.maxTokens ?? LLM_DEFAULT_MAX_TOKENS,
+        timeoutMs: Math.min(LLM_CALL_TIMEOUT_MS, remaining),
+        signal: req.signal,
+      };
+      try {
+        let res;
+        if (provider.capabilities.stream && provider.stream) {
+          res = await provider.stream(preq, relay);
+        } else {
+          res = await provider.complete(preq);
+          relay(res.text);
+        }
+        return { ...res, provider: provider.name, ms: Date.now() - started };
+      } catch (e) {
+        if (e instanceof LlmAbortedError) throw e;
+        const error = e instanceof Error ? e.message : String(e);
+        attempts.push({ provider: provider.name, error, ms: Date.now() - started });
+        if (emitted) {
+          this.logger.warn(`${provider.name} stream broke after first byte (${error}); no fallback`);
+          throw new LlmStreamBrokenError(error, provider.name);
+        }
+        this.logger.warn(`${provider.name} stream failed before first byte (${error}); ${chain.indexOf(provider) < chain.length - 1 ? 'trying next' : 'no more providers'}`);
+      }
+    }
+    throw new LlmUnavailableError(attempts.length ? 'All LLM providers failed' : 'Run deadline exceeded before an LLM call', attempts);
+  }
+</script>
+<ol class="notes">
+  <li data-line="140">The same provider chain as <code>complete()</code>: the agent’s pinned provider, or the configured order.</li>
+  <li data-line="144">Per attempt: has <b>this</b> provider sent any text yet?</li>
+  <li data-line="147"><code>relay</code> wraps the caller’s <code>onText</code> to set the flag. The provider never knows about fallbacks.</li>
+  <li data-line="162">Native streaming when the provider supports it (Bedrock <code>converse-stream</code>, OpenAI-compatible <code>stream: true</code>).</li>
+  <li data-line="165"><b>Emulation:</b> a provider that can’t stream answers in one piece, emitted as a single chunk. The client sees one big <code>text.delta</code>; the contract holds.</li>
+  <li data-line="170">A caller abort is never “try the next provider”.</li>
+  <li data-line="173"><b>Why no fallback:</b> the client already displayed “- Ravi asks for”. A second provider would start its own, different answer, and the user would see half of one summary glued to all of another. Failing cleanly is better.</li>
+  <li data-line="177">Before the first byte, falling back is invisible to the client, so it does, exactly like <code>complete()</code>.</li>
+</ol>
+</figure>
+
+<h3>Validation retry → <code>text.reset</code></h3>
+<p>The streamed text is not validated until the model finishes. If it then fails (too long for <code>maxOutputChars</code>, an empty answer…), the runtime retries with a correction, like JSON runs always did. But the client already showed the rejected text.</p>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="333">
+<script type="text/x-code">
+        const checked = this.checkOutput(agent, res.text);
+        await sink.step({ kind: 'VALIDATION', name: 'output', ok: checked.ok, code: checked.ok ? undefined : 'OUTPUT_INVALID' });
+        if (checked.ok) return await finish('SUCCEEDED', checked.value);
+        if (retries++ >= limits.maxRetries) return await finish('FAILED', agent.fallbackOutput, 'output_invalid');
+        messages.push({ role: 'assistant', content: res.text }, { role: 'user', content: CORRECTION(checked.errors) });
+        if (streamedText) {
+          // The caller already showed rejected text: tell it to discard before the retry streams.
+          emitter!.emit({ type: 'text.reset' });
+          streamedText = false;
+        }
+        filter = new ReasoningFilter();
+</script>
+<ol class="notes">
+  <li data-line="333">TEXT output checks: trimmed, reasoning stripped (<code>stripReasoning</code>, the non-streaming twin of the filter), <code>maxOutputChars</code>.</li>
+  <li data-line="335">Valid: <code>finish</code> emits <code>run.completed</code> with this checked value. Note it isn’t the raw concatenation of deltas, which is why clients cache <code>output</code>.</li>
+  <li data-line="337">The rejected answer and a correction go into the conversation; the loop calls the model again.</li>
+  <li data-line="338">Only if something was actually shown. A reset with nothing on screen would be noise.</li>
+  <li data-line="343">The retry starts with a clean filter (no half-tag state from the rejected answer).</li>
+</ol>
+</figure>
+<div class="callout"><span class="t">Changed later (S2)</span>In S1 a streaming agent could not have tools (“stream agents must output text and can’t call tools yet”). S2 lifted that: lines 293–298 now also send <code>text.reset</code> when the model writes some prose (“let me check…”) and then decides to call a tool or agent. The save rule is now only “stream needs TEXT”.</div>
+
+<h3>The reasoning filter</h3>
+<p>Some models write their reasoning in <code>&lt;thinking&gt;…&lt;/thinking&gt;</code> before the answer. For JSON runs, <code>stripReasoning()</code> removes it from the final text. A stream can’t wait for the final text, and a tag can arrive split: <code>"&lt;thin"</code> in one chunk and <code>"king&gt;"</code> in the next.</p>
+<figure class="code" data-file="src/modules/runtime/services/reasoning-filter.ts" data-start="1">
+<script type="text/x-code">
+// Removes <thinking>…</thinking> / <reasoning>…</reasoning> from a TEXT stream as it arrives,
+// including tags split across chunks, and drops leading whitespace. The final stored answer is
+// cleaned separately by stripReasoning(); this keeps the live stream consistent with it.
+const OPEN = /<(thinking|reasoning)>/i;
+const OPEN_TAGS = ['<thinking>', '<reasoning>'];
+
+export class ReasoningFilter {
+  private buf = '';
+  private inside: string | null = null;
+  private started = false;
+
+  /** Visible text for this chunk ('' when everything is held back or hidden). */
+  push(chunk: string): string {
+    this.buf += chunk;
+    let out = '';
+    for (;;) {
+      if (this.inside) {
+        const close = `</${this.inside}>`;
+        const i = this.buf.toLowerCase().indexOf(close);
+        if (i < 0) {
+          // Keep only a tail that could be the start of the closing tag.
+          this.buf = this.buf.slice(Math.max(0, this.buf.length - (close.length - 1)));
+          break;
+        }
+        this.buf = this.buf.slice(i + close.length);
+        this.inside = null;
+        continue;
+      }
+      const m = OPEN.exec(this.buf);
+      if (m) {
+        out += this.buf.slice(0, m.index);
+        this.buf = this.buf.slice(m.index + m[0].length);
+        this.inside = m[1].toLowerCase();
+        continue;
+      }
+      // No complete open tag: hold back a trailing fragment that could become one.
+      const lt = this.buf.lastIndexOf('<');
+      const tail = lt >= 0 ? this.buf.slice(lt).toLowerCase() : '';
+      if (lt >= 0 && OPEN_TAGS.some((t) => t.startsWith(tail))) {
+        out += this.buf.slice(0, lt);
+        this.buf = this.buf.slice(lt);
+      } else {
+        out += this.buf;
+        this.buf = '';
+      }
+      break;
+    }
+    return this.lead(out);
+  }
+
+  /** Whatever is still held back once the stream ends (never hidden reasoning). */
+  flush(): string {
+    const rest = this.inside ? '' : this.buf;
+    this.buf = '';
+    return this.lead(rest);
+  }
+
+  private lead(text: string): string {
+    if (this.started) return text;
+    const t = text.replace(/^\s+/, '');
+    if (t) this.started = true;
+    return t;
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="4">Case-insensitive, two tag names. The close tag is matched by the name that opened it (line 18).</li>
+  <li data-line="9"><code>inside</code> is the state machine: <code>null</code> = showing text; <code>'thinking'</code> = hiding until <code>&lt;/thinking&gt;</code>.</li>
+  <li data-line="14">Everything goes into one buffer first; the loop then decides how much of it is safe to release.</li>
+  <li data-line="22">Inside a block and no close tag yet: throw the hidden text away, but keep the last <code>close.length - 1</code> characters, since they might be the start of <code>&lt;/thinking&gt;</code>.</li>
+  <li data-line="29">A complete open tag: release the text before it, switch to hiding, keep looping (the close may be in the same chunk).</li>
+  <li data-line="39"><b>The split-tag case.</b> If the buffer ends with something like <code>&lt;thi</code> that could still become an open tag, hold it back. If it can’t (<code>&lt; 5</code>, <code>&lt;they</code>), release it.</li>
+  <li data-line="48">Leading whitespace of the whole answer is dropped (models often start with <code>\n\n</code> after a thinking block).</li>
+  <li data-line="53">At the end: release what’s held back, unless we’re still inside a block. An unterminated <code>&lt;thinking&gt;</code> never leaks.</li>
+</ol>
+</figure>
+
+<div class="card" id="rf-lab">
+  <h3 style="margin-top:0">Try it: feed chunks to the filter</h3>
+  <p class="small muted">Same algorithm as <code>reasoning-filter.ts</code>, in your browser. Separate chunks with <code>|</code>. Each row is one <code>push()</code>; the last row is <code>flush()</code>.</p>
+  <input id="rf-in" class="search" spellcheck="false" style="font-family:var(--mono)" value="  &lt;thin|king&gt;user wants a summary|&lt;/thi|nking&gt;\n- Ravi asks for the invoice [1]|. 3 &lt;| 5 days left">
+  <div id="rf-out" style="margin-top:12px"></div>
+  <p class="small muted" style="margin-bottom:0">Try: <code>a &lt;th|ey said</code> · <code>ok &lt;thinking&gt;never closed</code> · <code>Intro &lt;Reasoning&gt;x|&lt;/REASONING&gt; outro</code></p>
+</div>
+<script>
+(function () {
+  const OPEN = /<(thinking|reasoning)>/i, OPEN_TAGS = ['<thinking>', '<reasoning>'];
+  function Filter() { this.buf = ''; this.inside = null; this.started = false; }
+  Filter.prototype.lead = function (t) { if (this.started) return t; const s = t.replace(/^\s+/, ''); if (s) this.started = true; return s; };
+  Filter.prototype.push = function (chunk) {
+    this.buf += chunk; let out = '';
+    for (;;) {
+      if (this.inside) { const close = `</${this.inside}>`; const i = this.buf.toLowerCase().indexOf(close);
+        if (i < 0) { this.buf = this.buf.slice(Math.max(0, this.buf.length - (close.length - 1))); break; }
+        this.buf = this.buf.slice(i + close.length); this.inside = null; continue; }
+      const m = OPEN.exec(this.buf);
+      if (m) { out += this.buf.slice(0, m.index); this.buf = this.buf.slice(m.index + m[0].length); this.inside = m[1].toLowerCase(); continue; }
+      const lt = this.buf.lastIndexOf('<'); const tail = lt >= 0 ? this.buf.slice(lt).toLowerCase() : '';
+      if (lt >= 0 && OPEN_TAGS.some((t) => t.startsWith(tail))) { out += this.buf.slice(0, lt); this.buf = this.buf.slice(lt); } else { out += this.buf; this.buf = ''; }
+      break;
+    }
+    return this.lead(out);
+  };
+  Filter.prototype.flush = function () { const rest = this.inside ? '' : this.buf; this.buf = ''; return this.lead(rest); };
+  const $ = (id) => document.getElementById(id);
+  const e = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  function run() {
+    const f = new Filter(); const rows = []; let shown = '';
+    $('rf-in').value.split('|').forEach((raw) => {
+      const c = raw.replace(/\\n/g, '\n'); const v = f.push(c); shown += v;
+      rows.push(`<tr><td><code>${e(JSON.stringify(c))}</code></td><td>${v ? '<code>text.delta ' + e(JSON.stringify(v)) + '</code>' : '<span class="muted">(no event)</span>'}</td><td>${f.inside ? 'hiding &lt;' + e(f.inside) + '&gt;' : 'showing'}</td><td><code>${e(JSON.stringify(f.buf))}</code></td></tr>`);
+    });
+    const r = f.flush(); shown += r;
+    rows.push(`<tr><td><i>flush()</i></td><td>${r ? '<code>text.delta ' + e(JSON.stringify(r)) + '</code>' : '<span class="muted">(no event)</span>'}</td><td></td><td></td></tr>`);
+    $('rf-out').innerHTML = '<div class="table-wrap"><table><tr><th>chunk in</th><th>emitted</th><th>state</th><th>held back</th></tr>' + rows.join('') + '</table></div><p><b>The client sees:</b> <code>' + e(JSON.stringify(shown)) + '</code></p>';
+  }
+  $('rf-in').addEventListener('input', run); run();
+})();
+</script>
+
+<h3>A bug found while applying: snapshots without <code>delivery</code></h3>
+<p>Applying MailMole’s manifest (only the summarizer had changed, gaining <code>"delivery": "stream"</code>) reported <b>all 9 agents</b> as changed. Vortex decides “changed?” by comparing the normalized definition with the last revision’s stored snapshot. Snapshots saved before migration 0004 had no <code>delivery</code> key, today’s normalized document has <code>delivery: "response"</code>, so they never compared equal, and every apply would create a pointless new revision of every agent.</p>
+<figure class="code" data-file="src/modules/agents/constants/agents.constants.ts" data-start="19">
+<script type="text/x-code">
+/**
+ * Values for definition fields added after some revisions were saved. Merged under every stored
+ * snapshot on read, so an old revision compares equal to the same definition re-sent today (no
+ * spurious new revisions) and reads show the effective value. Add an entry with each new field.
+ */
+export const SNAPSHOT_FIELD_DEFAULTS = { kind: 'TASK', delivery: 'response', agents: [], memory: null } as const;
+</script>
+<ol class="notes">
+  <li data-line="24">Merged <b>under</b> every stored snapshot on read (<code>agents.repository.ts:76</code>: <code>{ ...SNAPSHOT_FIELD_DEFAULTS, ...snapshot }</code>), so a stored value always wins and a missing one gets today’s default. In S1 it held only <code>delivery</code>; <code>agents</code> (S2), <code>kind</code> and <code>memory</code> (S3) were added the same way. A regression e2e test covers it.</li>
+</ol>
+</figure>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 3</span>MailMole: proxying the stream (D4)</h2>
+<p>D4 says the browser must not know Vortex exists. So MailMole doesn’t pipe Vortex’s bytes through: it <b>parses</b> them and <b>re-emits its own events</b>. The translation lives in one function.</p>
+<div class="table-wrap"><table>
+  <tr><th>Vortex sends</th><th><code>VortexClient.streamRun</code> yields</th><th>Browser gets</th></tr>
+  <tr><td><code>run.started</code></td><td>(nothing)</td><td>(nothing)</td></tr>
+  <tr><td><code>text.delta {text}</code></td><td><code>{type:'text', text}</code></td><td><code>{"type":"text","text":…}</code> → append</td></tr>
+  <tr><td><code>text.reset</code></td><td><code>{type:'reset'}</code></td><td><code>{"type":"reset"}</code> → clear (new)</td></tr>
+  <tr><td><code>run.completed</code></td><td><code>{type:'done', result}</code> (internal)</td><td>SUCCEEDED: nothing more (text already shown; cached server-side) · otherwise a notice or <code>error</code></td></tr>
+  <tr><td><code>error</code>, broken stream, HTTP error</td><td><code>{type:'done', result: UNAVAILABLE}</code></td><td><code>{"type":"error","message":"AI summary unavailable right now"}</code></td></tr>
+  <tr><td><code>: ping</code></td><td>(skipped)</td><td>(nothing)</td></tr>
+  <tr><td colspan="2">(fresh cached summary, no Vortex call)</td><td><code>{"type":"cached","summary":…,"model":…}</code></td></tr>
+</table></div>
+
+<figure class="code" data-lang="ts" data-title="mailmole-backend/src/modules/vortex/vortex-client.service.ts:87 (streamRun, second half)">
+<script type="text/x-code">
+    if (res.status !== 200 || !res.headers.get('content-type')?.includes('text/event-stream') || !res.body) {
+      const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+      const code = typeof body?.error === 'string' ? body.error : `HTTP_${res.status}`;
+      this.logger.error(`stream ${agent} rejected: ${res.status} ${code}`);
+      yield { type: 'done', result: { status: 'UNAVAILABLE', error: `${res.status} ${code}` } };
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let i: number;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const line = buf.slice(0, i).split('\n').find((l) => l.startsWith('data:'));
+          buf = buf.slice(i + 2);
+          if (!line) continue; // ': ping' keep-alives
+          const ev = JSON.parse(line.slice(5).trim()) as { type: string; text?: string; [k: string]: unknown };
+          if (ev.type === 'text.delta' && typeof ev.text === 'string') yield { type: 'text', text: ev.text };
+          else if (ev.type === 'text.reset') yield { type: 'reset' };
+          else if (ev.type === 'run.completed') {
+            const { type: _type, ms: _ms, ...result } = ev;
+            yield { type: 'done', result: result as unknown as VortexRunResult<T> };
+            return;
+          } else if (ev.type === 'error') {
+            yield { type: 'done', result: { status: 'UNAVAILABLE', error: String(ev.code ?? 'error') } };
+            return;
+          }
+        }
+      }
+      yield { type: 'done', result: { status: 'UNAVAILABLE', error: 'stream ended without a result' } };
+    } catch (e) {
+      yield { type: 'done', result: { status: 'UNAVAILABLE', error: e instanceof Error ? e.message : 'stream failed' } };
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+  }
+</script>
+<ol class="notes">
+  <li data-line="1">Vortex answered with JSON instead of a stream: a 4xx (bad key, unknown agent, bad inputs, 406 not a streaming agent). That’s a MailMole bug or misconfiguration, so it’s logged loudly and becomes <code>UNAVAILABLE</code>. <code>streamRun</code> never throws.</li>
+  <li data-line="9"><code>res.body</code> is a web <code>ReadableStream</code> of bytes; the reader pulls one chunk at a time.</li>
+  <li data-line="16"><code>{ stream: true }</code> tells the decoder a multi-byte UTF-8 character may be split across chunks (an emoji or “é” cut in half), so it waits for the rest instead of emitting garbage.</li>
+  <li data-line="18">The frame loop from the lab above: only complete events (up to <code>\n\n</code>) are parsed; the remainder waits in <code>buf</code>.</li>
+  <li data-line="21"><code>: ping</code> has no <code>data:</code> line → skipped.</li>
+  <li data-line="23"><b>The translation.</b> Vortex’s <code>text.delta</code> becomes MailMole’s <code>text</code>. From here on, nothing in MailMole knows Vortex’s event names.</li>
+  <li data-line="26">Drops <code>type</code> and <code>ms</code>; what’s left (<code>runId, status, output, failReason, usage</code>) is exactly the JSON run result, so the feature code handles streamed and JSON runs the same way.</li>
+  <li data-line="35">The connection ended without <code>run.completed</code> (Vortex crashed, network cut): still exactly one <code>done</code>.</li>
+  <li data-line="39">Always release the connection. If the consumer stops iterating early (the browser left), this closes the Vortex stream, which makes Vortex abort the run.</li>
+</ol>
+</figure>
+
+<h3>The summary feature: stream through, cache only the final answer</h3>
+<figure class="code" data-lang="ts" data-title="mailmole-backend/src/modules/ai/services/ai-summarize.service.ts:104">
+<script type="text/x-code">
+  // Vortex agent mailmole.thread-summarizer (delivery 'stream'): text streams through as
+  // MailMole's own 'text' events; a Vortex reset becomes MailMole's 'reset'. The cache stores
+  // the final validated output from 'done', never the partial stream.
+  private async *summarizeRemote(uid: bigint, tid: bigint, signal?: AbortSignal): AsyncGenerator<SummaryEvent> {
+    let result;
+    let streamed = false;
+    for await (const ev of this.vortex!.streamRun<string>(AGENTS.summarizer, `user:${uid}`, { threadId: Number(tid) }, 35_000, signal)) {
+      if (ev.type === 'text') {
+        streamed = true;
+        yield { type: 'text', text: ev.text };
+      } else if (ev.type === 'reset') {
+        streamed = false;
+        yield { type: 'reset' };
+      } else {
+        result = ev.result;
+      }
+    }
+    if (result?.status === 'SUCCEEDED') {
+      const text = String(result.output).trim();
+      if (!streamed) yield { type: 'text', text };
+      await this.prisma.thread.update({
+        where: { id: tid },
+        data: { summary: text, summaryAt: new Date(), summaryModel: result.usage?.model ?? 'unknown' },
+      });
+      return;
+    }
+    // Anything below is not a summary: drop text already shown (e.g. a stream that broke midway).
+    if (streamed) yield { type: 'reset' };
+    if (result?.status === 'INPUT_UNRESOLVED' && result.failReason?.endsWith(': RESTRICTED')) {
+      yield { type: 'text', text: RESTRICTED_NOTICE };
+      return;
+    }
+    if (result?.status === 'REFUSED') {
+      yield { type: 'text', text: SUSPICIOUS_NOTICE };
+      return;
+    }
+    if (result?.status === 'CANCELLED' || signal?.aborted) return; // the browser left: nothing to say
+    this.logger.warn(`summarize ${String(tid)} via Vortex: ${result?.status} ${result?.status === 'UNAVAILABLE' ? result.error : (result?.failReason ?? '')}`);
+    // The SSE controller turns this into { type: 'error', message } (same as an LLM error before).
+    throw new Error('AI summary unavailable right now');
+  }
+</script>
+<ol class="notes">
+  <li data-line="7">35 s timeout (the agent’s own Vortex timeout is 30 s) and the browser’s abort <code>signal</code>. <code>streamRun</code> combines them with <code>AbortSignal.any</code>.</li>
+  <li data-line="9"><code>streamed</code> = “the browser is showing text right now”. Needed to decide whether a later failure must clear the screen.</li>
+  <li data-line="13">A Vortex reset is passed on, and nothing is on screen any more.</li>
+  <li data-line="18">Only a <code>SUCCEEDED</code> run is cached, and with <code>result.output</code> (validated, trimmed, reasoning-free), <b>never</b> the concatenated pieces.</li>
+  <li data-line="20">A safety net: if the run succeeded but nothing is on screen (for example a reset was the last thing the browser saw), send the final text once.</li>
+  <li data-line="28">Anything below is <b>not a summary</b>. If a broken stream left half a summary on screen, clear it before showing a notice or error.</li>
+  <li data-line="29">The thread involves a restricted contact: MailMole’s own <code>threads.get</code> tool refused, so Vortex reports <code>INPUT_UNRESOLVED</code> with <code>thread: RESTRICTED</code>. (MailMole checks locally first, so this is the second line of defence.)</li>
+  <li data-line="37">The browser left: nobody to tell, nothing to cache.</li>
+  <li data-line="40">Down / failed → the route turns this into MailMole’s <code>error</code> event, the same thing the browser got for an LLM error before the migration.</li>
+</ol>
+</figure>
+
+<h3>The route: SSE out, abort in</h3>
+<figure class="code" data-lang="ts" data-title="mailmole-backend/src/modules/mail/controllers/threads.controller.ts:117">
+<script type="text/x-code">
+  // Thread summary as server-sent events (cached when fresh, else live
+  // stream). EventSource can't POST, so clients use fetch + reader.
+  @Post(':id/summarize')
+  @UseGuards(JwtAuthGuard)
+  async summarize(
+    @CurrentUser() user: RequestUser,
+    @Param('id') id: string,
+    @Query('force') force: string | undefined,
+    @Res() res?: Response,
+  ): Promise<void> {
+    const response = res as Response;
+    // Browser closed the panel / navigated away: stop the AI work behind it too.
+    const abort = new AbortController();
+    response.on('close', () => {
+      if (!response.writableEnded) abort.abort();
+    });
+    response.setHeader('Content-Type', 'text/event-stream');
+    response.setHeader('Cache-Control', 'no-cache');
+    response.setHeader('Connection', 'keep-alive');
+    try {
+      for await (const chunk of this.aiSummarize.summarize(user.id, id, force === 'true', abort.signal)) {
+        response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      }
+    } catch (e) {
+      response.write(
+        `data: ${JSON.stringify({ type: 'error', message: e instanceof Error ? e.message : 'summarize failed' })}\n\n`,
+      );
+    } finally {
+      response.end();
+    }
+  }
+</script>
+<ol class="notes">
+  <li data-line="13">The same pattern as Vortex’s controller, one hop earlier. This controller is the start of the cancellation chain: browser → MailMole → Vortex → Bedrock.</li>
+  <li data-line="15">Normal end (<code>writableEnded</code>) vs the browser closing the panel early.</li>
+  <li data-line="17">MailMole writes its own SSE headers immediately (it has no pre-stream JSON errors to preserve: a missing thread is thrown inside the generator and becomes an <code>error</code> event).</li>
+  <li data-line="21"><code>for await</code> over an async generator: each <code>yield</code> in <code>AiSummarizeService</code> becomes one frame here, as it happens. Backpressure is natural: the generator doesn’t run ahead of the writes.</li>
+  <li data-line="26">MailMole’s error event: just a message, no Vortex codes or provider names (D4).</li>
+</ol>
+</figure>
+
+<h3>The browser: two lines for <code>reset</code></h3>
+<figure class="code" data-lang="ts" data-title="mailmole-frontend/src/features/mailbox/components/ThreadChatView.tsx:132">
+<script type="text/x-code">
+ const startSummary = (force = false) => {
+  if (!thread || summaryStreaming) return;
+  setSummaryStreaming(true);
+  setSummaryError(null);
+  if (force) setSummary('');
+  let acc = '';
+  void streamThreadSummary(
+   thread.id,
+   (e) => {
+    if (e.type === 'text') {
+     acc += e.text;
+     setSummary(acc);
+    } else if (e.type === 'reset') {
+     acc = '';
+     setSummary('');
+    } else if (e.type === 'cached') {
+     setSummary(e.summary);
+    } else {
+     setSummaryError(e.message);
+    }
+   },
+   force,
+  ).finally(() => setSummaryStreaming(false));
+ };
+</script>
+<ol class="notes">
+  <li data-line="6"><code>acc</code> accumulates the pieces; React state gets the whole string each time.</li>
+  <li data-line="10">Append and re-render: this is the typing effect.</li>
+  <li data-line="13">The only frontend change for S1: forget what was shown. The next <code>text</code> events are the retry (or a notice).</li>
+  <li data-line="16">A fresh cached summary arrives as one event, no AI call.</li>
+</ol>
+</figure>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 4</span>The whole flow, one streamed summary</h2>
+<div class="flow">
+<script type="application/json">
+{
+  "title": "“Summarize this thread”, streamed end to end",
+  "subtitle": "Browser → MailMole → Vortex → Bedrock and back, with the actual frames",
+  "intro": "Thread 218, not cached, no restricted contacts, `AGENTS_REMOTE` includes `summary`. Payloads show the **actual bytes** on each hop (ids and text are illustrative). Press **Next**.",
+  "lanes": [
+    {"id": "ui", "label": "Browser", "sub": "ThreadChatView"},
+    {"id": "app", "label": "MailMole", "sub": "route + VortexClient"},
+    {"id": "vx", "label": "Vortex", "sub": "runs + runtime"},
+    {"id": "tool", "label": "MailMole tools", "sub": "/internal/agent-tools"},
+    {"id": "llm", "label": "Bedrock", "sub": "converse-stream"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "POST /api/threads/218/summarize", "title": "Browser opens the summary", "note": "`fetch()` with the JWT, then reads `response.body` (EventSource can’t POST).", "where": "mailmole-frontend/src/lib/api/threads.ts streamThreadSummary"},
+    {"from": "app", "to": "app", "label": "cache stale · not restricted · remote", "title": "MailMole’s own checks first", "note": "`summaryAt < lastActivityAt` (or `force`), no restricted contact among the participants, and `isRemote('summary')`. The route has already sent its own SSE headers."},
+    {"from": "app", "to": "vx", "label": "POST /v1/runs (SSE)", "title": "VortexClient.streamRun", "note": "Same body as a JSON run. Only the `Accept` header differs. The key is server-side only.", "payload": "POST /v1/runs\naccept: text/event-stream\nauthorization: Bearer <run key>\n\n{\"agent\":\"mailmole.thread-summarizer\",\"subject\":\"user:7\",\"inputs\":{\"threadId\":218}}", "where": "vortex-client.service.ts:77"},
+    {"from": "vx", "to": "vx", "label": "auth · agent · delivery · inputs", "title": "Checks that can still be JSON errors", "note": "Unknown agent → 404, `delivery: response` → **406 STREAM_NOT_SUPPORTED**, bad inputs → 400. All thrown before the first event, so they go out as normal JSON (`SseEmitter` hasn’t sent headers)."},
+    {"from": "vx", "to": "app", "label": "run.started", "kind": "event", "title": "First frame: headers flushed", "note": "The run row exists. `SseEmitter.emit` sends status 200 + SSE headers, starts the 15 s ping, and writes the frame. `streamRun` ignores this event.", "payload": "HTTP/1.1 200 OK\ncontent-type: text/event-stream; charset=utf-8\nx-accel-buffering: no\n\ndata: {\"type\":\"run.started\",\"runId\":284,\"agent\":\"mailmole.thread-summarizer\",\"revision\":3}\n\n"},
+    {"from": "vx", "to": "tool", "label": "signed POST /threads.get", "title": "TOOL input: Vortex fetches the thread", "note": "The summarizer’s `thread` input comes from MailMole’s `threads.get` tool (latest 15 messages), HMAC-signed. Not streamed: it’s an input, resolved before the model runs.", "payload": {"threadId": 218, "maxMessages": 15}},
+    {"from": "tool", "to": "vx", "label": "{ subject, messages[15] }", "kind": "return", "title": "Thread data, validated", "payload": {"subject": "Q3 invoice", "messages": ["…15 messages, oldest first…"]}},
+    {"from": "vx", "to": "vx", "label": "injection scan · prompt", "title": "Guard and prompt (unchanged)", "note": "Same pipeline as JSON runs. A suspicious thread ends here as `REFUSED` (and the client gets `run.completed` with status REFUSED)."},
+    {"divider": "the model streams"},
+    {"from": "vx", "to": "llm", "label": "converse-stream", "title": "Gateway completeStream", "note": "`accept: application/vnd.amazon.eventstream`, with the abort signal. Bedrock is the first provider in the chain."},
+    {"from": "llm", "to": "vx", "label": "binary frames: deltas", "kind": "event", "title": "Provider pieces arrive", "note": "Binary event-stream frames, parsed by `event-stream.ts`. Each `contentBlockDelta` becomes one `onText(t)` call. Suppose the first two are `\"<thin\"` and `\"king>…\"`."},
+    {"from": "vx", "to": "vx", "label": "ReasoningFilter.push", "title": "Reasoning hidden live", "note": "`\"<thin\"` could be the start of `<thinking>` → held back. `\"king>…</thinking>\\n- Ravi asks\"` → the block is dropped, leading whitespace dropped, `\"- Ravi asks\"` released."},
+    {"from": "vx", "to": "app", "label": "text.delta", "kind": "event", "title": "First visible text", "payload": "data: {\"type\":\"text.delta\",\"text\":\"- Ravi asks\"}\n\n"},
+    {"from": "app", "to": "ui", "label": "text", "kind": "event", "tone": "good", "title": "Translated and forwarded (t ≈ 1.1 s)", "note": "`streamRun` yields `{type:'text'}`; `AiSummarizeService` yields it; the route writes MailMole’s own frame. Vortex’s event name stays behind.", "payload": "data: {\"type\":\"text\",\"text\":\"- Ravi asks\"}\n\n"},
+    {"from": "vx", "to": "app", "label": "text.delta × ~20", "kind": "event", "title": "The rest of the summary", "payload": "data: {\"type\":\"text.delta\",\"text\":\" for the Q3 invoice by Friday [1]\\n- \"}\n\n"},
+    {"from": "app", "to": "ui", "label": "text × ~20", "kind": "event", "title": "Typing effect", "note": "The frontend appends each piece: `acc += e.text; setSummary(acc)`."},
+    {"from": "llm", "to": "vx", "label": "messageStop + usage", "kind": "return", "title": "Model done", "note": "`completeStream` returns the full text + usage, exactly like `complete()` would."},
+    {"divider": "finish"},
+    {"from": "vx", "to": "vx", "label": "checkOutput → SUCCEEDED", "title": "Validated, recorded", "note": "TEXT checks (reasoning stripped, ≤ 3000 chars). `DbRunSink.finish` writes status, tokens, model, latency: no content."},
+    {"from": "vx", "to": "app", "label": "run.completed", "kind": "event", "tone": "good", "title": "The final, validated answer", "payload": "data: {\"type\":\"run.completed\",\"runId\":284,\"status\":\"SUCCEEDED\",\"output\":\"- Ravi asks for the Q3 invoice by Friday [1]\\n- …\",\"usage\":{\"promptTokens\":2104,\"completionTokens\":96,\"provider\":\"bedrock\",\"model\":\"amazon.nova-micro-v1:0\"},\"ms\":2010}\n\n"},
+    {"from": "app", "to": "app", "label": "done → cache output", "title": "Cache the validated text", "note": "`Thread.summary = result.output`, `summaryModel = usage.model`. Not the concatenated deltas.", "where": "ai-summarize.service.ts:121"},
+    {"from": "app", "to": "ui", "label": "end of response", "kind": "return", "title": "Stream closes", "note": "`response.end()`. The browser already has the full text; `writableEnded` is now true, so the `close` handler won’t abort anything."}
+  ]
+}
+</script>
+</div>
+
+<h2><span class="part">Part 4</span>When things go wrong mid-stream</h2>
+<div class="tabs">
+<section data-tab="Validation retry → reset">
+<div class="flow">
+<script type="application/json">
+{
+  "title": "A streamed answer is rejected, then retried",
+  "subtitle": "The e2e scenario “a rejected streamed answer emits text.reset before the retry”",
+  "intro": "The agent has `maxOutputChars: 50` and the model writes too much. The client already showed it. What now?",
+  "lanes": [
+    {"id": "ui", "label": "Browser"},
+    {"id": "app", "label": "MailMole"},
+    {"id": "vx", "label": "Vortex"},
+    {"id": "llm", "label": "Model"}
+  ],
+  "steps": [
+    {"from": "llm", "to": "vx", "label": "long answer…", "kind": "event", "title": "Model streams a too-long answer"},
+    {"from": "vx", "to": "app", "label": "text.delta × n", "kind": "event", "title": "Already sent to the client"},
+    {"from": "app", "to": "ui", "label": "text × n", "kind": "event", "title": "Already on screen"},
+    {"from": "vx", "to": "vx", "label": "checkOutput → OUTPUT_INVALID", "tone": "bad", "title": "Validation fails", "note": "Exceeds `maxOutputChars`. Retries left (`maxRetries: 1`), so: correction message, call again.", "where": "runtime.service.ts:336"},
+    {"from": "vx", "to": "app", "label": "text.reset", "kind": "event", "title": "Discard what you showed", "payload": "data: {\"type\":\"text.reset\"}\n\n"},
+    {"from": "app", "to": "ui", "label": "reset", "kind": "event", "title": "Frontend clears the summary", "payload": "data: {\"type\":\"reset\"}\n\n"},
+    {"from": "vx", "to": "llm", "label": "retry + correction", "title": "Second model call", "note": "The rejected answer and the validation errors are in the conversation. Fresh `ReasoningFilter`."},
+    {"from": "vx", "to": "app", "label": "text.delta “Short.”", "kind": "event", "title": "The retry streams", "payload": "data: {\"type\":\"text.delta\",\"text\":\"Short.\"}\n\n"},
+    {"from": "app", "to": "ui", "label": "text", "kind": "event", "title": "New text appears"},
+    {"from": "vx", "to": "app", "label": "run.completed SUCCEEDED", "kind": "event", "tone": "good", "title": "Final answer = the retry", "payload": {"type": "run.completed", "status": "SUCCEEDED", "output": "Short."}}
+  ]
+}
+</script>
+</div>
+</section>
+<section data-tab="Browser leaves → CANCELLED">
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Closing the panel cancels the run everywhere",
+  "subtitle": "Live check: browser closed at 0.4 s → run 286 CANCELLED in Vortex",
+  "intro": "Each hop turns “my client went away” into an abort of the request it made. No hop needs to know about the others.",
+  "lanes": [
+    {"id": "ui", "label": "Browser"},
+    {"id": "app", "label": "MailMole"},
+    {"id": "vx", "label": "Vortex"},
+    {"id": "llm", "label": "Bedrock"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "connection closed", "tone": "bad", "title": "User closes the panel", "note": "The browser drops the fetch; the TCP connection to MailMole closes."},
+    {"from": "app", "to": "app", "label": "'close' → abort.abort()", "title": "MailMole route notices", "note": "`!response.writableEnded`, so this is an early close.", "where": "threads.controller.ts:130"},
+    {"from": "app", "to": "vx", "label": "connection closed", "tone": "bad", "title": "VortexClient’s fetch is aborted", "note": "The signal is part of `AbortSignal.any([timeout, signal])`, so `fetch` drops the connection to Vortex. The pending `reader.read()` fails → `done` UNAVAILABLE."},
+    {"from": "vx", "to": "vx", "label": "'close' → abort.abort()", "title": "Vortex controller notices", "where": "runs.controller.ts:37"},
+    {"from": "vx", "to": "llm", "label": "request aborted", "tone": "bad", "title": "Gateway cancels the provider call", "note": "The signal was passed into the provider’s fetch. Bedrock stops generating; we stop paying for tokens."},
+    {"from": "vx", "to": "vx", "label": "LlmAbortedError → CANCELLED", "title": "Run recorded as CANCELLED", "note": "`finish('CANCELLED', fallback, 'cancelled')`. The emitter’s `run.completed` write is skipped (`writableEnded`).", "where": "runtime.service.ts:273"},
+    {"from": "app", "to": "app", "label": "signal.aborted → return", "title": "Nothing cached, nothing sent", "note": "`summarizeRemote` sees the abort and returns quietly. The cached summary is untouched, so the next open regenerates it."}
+  ]
+}
+</script>
+</div>
+</section>
+<section data-tab="Provider breaks → stream_broken">
+<div class="flow">
+<script type="application/json">
+{
+  "title": "The provider fails after the first byte",
+  "subtitle": "The e2e scenario “a stream that breaks after the first byte fails cleanly (no fallback)”",
+  "lanes": [
+    {"id": "ui", "label": "Browser"},
+    {"id": "app", "label": "MailMole"},
+    {"id": "vx", "label": "Vortex"},
+    {"id": "llm", "label": "Provider"}
+  ],
+  "steps": [
+    {"from": "llm", "to": "vx", "label": "“Partial ”", "kind": "event", "title": "Some text arrives"},
+    {"from": "vx", "to": "app", "label": "text.delta", "kind": "event", "title": "Forwarded"},
+    {"from": "app", "to": "ui", "label": "text", "kind": "event", "title": "On screen"},
+    {"from": "llm", "to": "vx", "label": "connection error", "kind": "return", "tone": "bad", "title": "Provider breaks", "note": "`emitted` is true for this provider → `LlmStreamBrokenError`, no fallback.", "where": "llm-gateway.service.ts:173"},
+    {"from": "vx", "to": "app", "label": "run.completed FAILED", "kind": "event", "title": "Clean failure", "payload": {"type": "run.completed", "status": "FAILED", "failReason": "stream_broken", "output": "Summary unavailable right now."}},
+    {"from": "app", "to": "ui", "label": "reset + error", "kind": "event", "tone": "bad", "title": "Half a summary is withdrawn", "note": "`streamed` was true → `reset`, then the thrown error becomes MailMole’s error event. Nothing cached.", "payload": "data: {\"type\":\"reset\"}\n\ndata: {\"type\":\"error\",\"message\":\"AI summary unavailable right now\"}\n\n"}
+  ]
+}
+</script>
+</div>
+</section>
+</div>
+
+<h2>Trade-offs and limits</h2>
+<ul>
+  <li><b>No resume.</b> A dropped connection cancels the run; there is no event id or replay. The client asks again, which is a new run. Fine for a 3 s summary; S3 sessions record turns as they happen for the longer case.</li>
+  <li><b>No provider fallback mid-answer.</b> A JSON run would quietly survive a provider failure by trying the next one; a streamed run that already showed text fails with <code>stream_broken</code>. Correctness over availability.</li>
+  <li><b>Streamed text is unvalidated until the end.</b> The user can briefly see an answer that is then rejected (<code>text.reset</code>). Hence: only cache <code>run.completed.output</code>.</li>
+  <li><b>The filter can delay a character or two.</b> A trailing <code>&lt;</code> is held until the next chunk proves it isn’t a tag.</li>
+  <li><b>One open connection per run on each hop.</b> Cheap in Node, but long tool calls keep sockets open (hence the ping, and <code>x-accel-buffering: no</code> for nginx).</li>
+  <li><b>D4 costs a translation layer.</b> MailMole parses and re-serializes every frame. In exchange the browser contract is MailMole’s alone, and Vortex can rename events without touching any frontend.</li>
+  <li><b>TEXT only.</b> A JSON answer isn’t useful half-written, so <code>delivery: "stream"</code> requires <code>outputMode: "TEXT"</code>.</li>
+</ul>
+
+<h2>Related concepts</h2>
+<div class="table-wrap"><table>
+  <tr><th>Concept</th><th>Relation to S1</th></tr>
+  <tr><td>HTTP chunked transfer encoding</td><td>How an HTTP/1.1 response with no known length is sent in pieces. SSE rides on it; SSE adds the event framing (<code>data:</code>, blank line).</td></tr>
+  <tr><td><code>EventSource</code></td><td>The browser’s built-in SSE client (GET only, auto-reconnect). Not used here: POST bodies, auth headers, and reconnects would start new runs.</td></tr>
+  <tr><td><code>AbortController</code> / <code>AbortSignal</code></td><td>The cancellation chain. <code>AbortSignal.any</code> combines “timeout” and “client left”; <code>AbortSignal.timeout</code> replaces manual timers.</td></tr>
+  <tr><td>Async generators (<code>async function*</code>)</td><td>How MailMole passes a stream through layers: <code>streamRun</code> → <code>summarizeRemote</code> → route, each a <code>for await</code>.</td></tr>
+  <tr><td>Backpressure</td><td>Pull-based reading (<code>reader.read()</code>, <code>for await</code>) means a slow consumer slows the producer instead of buffering unbounded data.</td></tr>
+</table></div>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>Why does <code>SseEmitter</code> send its headers on the first event instead of in the constructor?</summary><div>So errors found before the run starts (404 unknown agent, 400 bad inputs, 406 not a streaming agent) can still be ordinary JSON responses with the right status code. Once SSE headers are out, the status is 200 forever and problems can only be events.</div></details>
+<details class="check"><summary>Bedrock fails after streaming three words. Why not try the next provider like a JSON run would?</summary><div>The client already displayed those three words. A second provider writes a different answer from scratch, so the user would see a mix of two answers. The run fails cleanly (<code>stream_broken</code>) and MailMole withdraws the partial text with <code>reset</code>. Before the first byte, falling back is invisible, so it does.</div></details>
+<details class="check"><summary>Why does MailMole cache <code>run.completed.output</code> and not the text it streamed?</summary><div>The streamed pieces aren’t validated: they may include a rejected attempt (before a <code>text.reset</code>), and the final output is trimmed and reasoning-stripped. <code>output</code> is the one value Vortex validated.</div></details>
+<details class="check"><summary>The user closes the summary panel. List what stops, in order.</summary><div>Browser fetch → MailMole route’s <code>close</code> → its <code>AbortController</code> → <code>VortexClient</code>’s fetch (via <code>AbortSignal.any</code>) → Vortex controller’s <code>close</code> → its <code>AbortController</code> → the gateway’s provider fetch → <code>LlmAbortedError</code> → run <code>CANCELLED</code>. MailMole caches nothing.</div></details>
+<details class="check"><summary>A chunk ends with <code>"see &lt;th"</code>. What does the reasoning filter emit, and why?</summary><div><code>"see "</code>. <code>&lt;th</code> could still become <code>&lt;thinking&gt;</code>, so it’s held back. If the next chunk is <code>"e list"</code>, it releases <code>"&lt;the list"</code>.</div></details>
+<details class="check"><summary>The browser receives <code>{"type":"text"}</code>, not <code>text.delta</code>. Which decision is that, and where is the translation?</summary><div>D4: the browser must not know Vortex exists. <code>VortexClient.streamRun</code> is the only place that reads Vortex event names; everything after it uses MailMole’s own events.</div></details>
+
+<h2>Decisions</h2>
+<div class="table-wrap"><table>
+  <tr><th>Decision</th><th>Who / when</th></tr>
+  <tr><td>Browsers never call Vortex; MailMole re-emits the stream in its own format (D4, stricter version)</td><td>You, 2026-11-21 (“browser should not know it is from vortex backend need to call vortex”)</td></tr>
+  <tr><td>Build streaming first (S1), piloted on the thread summary</td><td>Plan build order, approved with D2/D3 on 2026-11-21</td></tr>
+  <tr><td>Same route, mode chosen by <code>Accept: text/event-stream</code>; <code>delivery</code> per agent (default <code>response</code>); stream needs TEXT</td><td>Designed while building S1, 2026-11-21</td></tr>
+  <tr><td>No provider fallback after the first streamed byte</td><td>Plan review (gateway rule), 2026-11-21</td></tr>
+  <tr><td>New run status <code>CANCELLED</code>; disconnect aborts model and tool calls</td><td>Plan (S10 review row), built in S1</td></tr>
+  <tr><td>New MailMole <code>reset</code> event; cache only the final validated output</td><td>Built in S1 (reported 2026-11-21)</td></tr>
+  <tr><td>Snapshot defaults merged on read (revision bug)</td><td>Found and fixed while applying the manifest, 2026-11-21</td></tr>
+</table></div>
+
+<h2>Where to read more</h2>
+<ul>
+  <li><a href="../../plans/stream-agents.md">plans/stream-agents.md</a> § Streaming and § S1 (live notes)</li>
+  <li><a href="../api.md">docs/api.md</a> § “Streaming a run”: the event table</li>
+  <li><a href="../../src/modules/runtime/services/sse-emitter.ts">sse-emitter.ts</a> · <a href="../../src/modules/runtime/services/reasoning-filter.ts">reasoning-filter.ts</a> · <a href="../../src/modules/runtime/types/run-events.types.ts">run-events.types.ts</a> · <a href="../../src/modules/runtime/controllers/runs.controller.ts">runs.controller.ts</a> · <a href="../../src/modules/gateway/services/llm-gateway.service.ts">llm-gateway.service.ts</a></li>
+  <li><a href="../../__tests__/runs.e2e-spec.ts">__tests__/runs.e2e-spec.ts</a> (“streamed runs”) · <a href="../../src/modules/runtime/__tests__/reasoning-filter.spec.ts">reasoning-filter.spec.ts</a></li>
+  <li>MailMole: <code>mailmole-backend/src/modules/vortex/vortex-client.service.ts</code>, <code>ai/services/ai-summarize.service.ts</code>, <code>plans/ai-to-vortex-migration.md</code> (#2 streaming note)</li>
+</ul>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

@@ -1,0 +1,931 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phase 0 Scaffold · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<body data-chapter="01-phase0">
+<main class="content">
+
+<div class="eyebrow">Chapter 01 · v1: agents with tools · Phase 0</div>
+<h1>Scaffold and tables: an empty service with the floor plan drawn</h1>
+<p class="lede">Before any agent could run, Vortex needed a home: a NestJS service that checks its settings, knows who is calling, and has a database whose tables already describe tools, agents and runs. Phase 0 built that home. Nothing in it “does AI” yet.</p>
+<div class="meta">
+  <span class="chip good">Built 2026-11-20</span>
+  <span class="chip">18 unit · 18 e2e passing</span>
+  <span class="chip">migration 0000_init</span>
+  <span class="chip accent">plans/agent-runtime-v1.md § 8, § 10</span>
+</div>
+
+<div class="ask">
+  <p>“we are going to use nestjs with drizzle and remaining same, build the phase 0 and tell me what you have build clearly, name the project as vortex”</p>
+  <p>“explain me each table and how we are gona use them”</p>
+  <p>“what to check after running and what is plan for phase 1”</p>
+  <p class="small muted" style="font-style:normal">Three messages on 2026-11-20. The first started the build; the other two asked for the two explanations this chapter is built around.</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was built</h2>
+<div class="built">
+  <div><b>Service shell</b><p>NestJS on port <b>3200</b>, every route under <code>/v1</code>. Settings checked at start; one error shape <code>{ statusCode, error, message }</code>; no CORS.</p></div>
+  <div><b>Keys</b><p>A client key (apps) and an admin key (you). Only sha256 hashes are stored. Neither key works in the other’s place.</p></div>
+  <div><b>Database</b><p>Postgres 16 + Drizzle. The 8 tables from the plan in one file, <code>schema.ts</code>; migration <code>0000_init.sql</code> applied.</p></div>
+  <div><b>Health + whoami</b><p><code>GET /v1/health</code> (public, 503 when the DB is down), <code>GET /v1/whoami</code>, <code>GET /v1/admin/whoami</code>.</p></div>
+  <div><b>Docker</b><p>Postgres on 5435. The API image runs its own migrations before starting, as a normal user.</p></div>
+  <div><b>Docs</b><p><code>README.md</code>, <code>CLAUDE.md</code>, <code>docs/architecture.md</code>, <code>docs/database.md</code>, a README in every folder.</p></div>
+</div>
+<div class="stats">
+  <div class="stat"><b>8</b><span>tables in 3 groups</span></div>
+  <div class="stat"><b>12</b><span>CHECK constraints (dropped in Phase 1)</span></div>
+  <div class="stat"><b>18 + 18</b><span>unit + e2e tests</span></div>
+  <div class="stat"><b>0</b><span>known vulnerabilities in production deps</span></div>
+</div>
+
+<div class="callout warn"><span class="t">Read this chapter with “then and now” in mind</span>The foundation stayed, but parts were rebuilt later. Client keys moved from <code>.env</code> into the database (Phase 1.5). The 12 CHECK constraints were dropped when you asked for no raw SQL (Phase 1). <code>client_key</code> text columns became foreign keys to a <code>clients</code> table. 8 tables became 15. The code below is the code <b>as it is now</b>; each note says what was different in Phase 0.</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 1</span>The problem: a service only backends talk to</h2>
+<p>MailMole needed AI in many places, and so would ExProf. The decision (chapter 00) was a <b>separate</b> service that both call. That gives Phase 0 three jobs before any agent exists:</p>
+<ol>
+  <li><b>Start safely.</b> A wrong setting should stop the service at boot, not fail on the first request at 2 a.m.</li>
+  <li><b>Know who is calling.</b> MailMole and ExProf get different keys. You, the admin, get a third one. A browser should never call Vortex at all.</li>
+  <li><b>Have the data model ready.</b> Phases 1–3 fill tables that Phase 0 creates. Getting the tables right first means later phases add code, not rewrites.</li>
+</ol>
+
+<pre class="plain">MailMole backend ──HTTPS + client key──►┐
+ExProf backend   ──HTTPS + client key──►├─► Vortex :3200/v1 ──► Postgres :5435 (Drizzle)
+You (admin)      ──HTTPS + admin key ──►┘        no CORS: a browser can't call it</pre>
+
+<h2><span class="part">Part 1</span>The service shell</h2>
+<p>Two files hold the setup. <code>main.ts</code> creates the app and listens. <code>bootstrap.ts</code> holds everything that <b>both</b> <code>main.ts</code> and the e2e tests must configure the same way, so the tests run the real app, not a lookalike.</p>
+
+<figure class="code" data-file="src/bootstrap.ts" data-start="6">
+<script type="text/x-code">
+/** Everything main.ts and the e2e tests must configure identically. */
+export function configureApp(app: NestExpressApplication): void {
+  const config = app.get<ConfigService<Env, true>>(ConfigService);
+  app.setGlobalPrefix('v1');
+  app.useBodyParser('json', { limit: config.get('JSON_BODY_LIMIT', { infer: true }) });
+  app.useGlobalFilters(new HttpExceptionFilter());
+  app.getHttpAdapter().getInstance().disable('x-powered-by');
+  // No CORS on purpose: only product backends call Vortex, never browsers.
+  app.enableShutdownHooks();
+}
+</script>
+<ol class="notes">
+  <li data-line="6">Shared with the e2e tests. If <code>main.ts</code> set the prefix and the tests forgot, the tests would pass against routes production doesn’t have.</li>
+  <li data-line="9">Every route lives under <code>/v1</code>. <code>GET /health</code> without the prefix is a 404. A future breaking change can live under <code>/v2</code> next to it.</li>
+  <li data-line="11">One global filter turns every thrown error into <code>{ statusCode, error, message }</code>, where <code>error</code> is a stable code like <code>UNAUTHORIZED</code> or <code>DB_UNAVAILABLE</code>. Callers branch on the code, not on English text.</li>
+  <li data-line="13">There is no <code>app.enableCors()</code>. Browsers enforce CORS, so without it no web page can read a Vortex response. Only server-side callers can use Vortex.</li>
+  <li data-line="14">On SIGTERM (Docker stop), Nest runs shutdown hooks. The database module uses one to close the Postgres pool cleanly.</li>
+</ol>
+</figure>
+
+<h3>Settings: checked once, all problems at once</h3>
+<figure class="code" data-file="src/common/config/env.schema.ts" data-start="45">
+<script type="text/x-code">
+/** ConfigModule `validate` hook: fails boot with every problem listed. */
+export function validateEnv(raw: Record<string, unknown>): Env {
+  // Empty strings from .env ("ADMIN_KEY_HASH=") mean "unset".
+  const cleaned = Object.fromEntries(Object.entries(raw).filter(([, v]) => v !== ''));
+  const result = envSchema.safeParse(cleaned);
+  if (!result.success) {
+    const problems = result.error.issues.map((i) => `  - ${i.path.join('.') || 'env'}: ${i.message}`);
+    throw new Error(`Invalid environment:\n${problems.join('\n')}`);
+  }
+  return result.data;
+}
+</script>
+<ol class="notes">
+  <li data-line="46"><code>@nestjs/config</code> calls this hook with the raw environment before any module starts. Throwing here stops the boot.</li>
+  <li data-line="48">An empty <code>ADMIN_KEY_HASH=</code> line in <code>.env</code> means “unset”, not “the empty string”.</li>
+  <li data-line="49">A zod schema describes every setting (<code>DATABASE_URL</code> must be a <code>postgres://</code> URL, <code>PORT</code> 1–65535, <code>ADMIN_KEY_HASH</code> 64 hex chars…). <code>safeParse</code> collects <b>every</b> issue instead of stopping at the first.</li>
+  <li data-line="51">So a broken <code>.env</code> prints, e.g., <code>Invalid environment: - DATABASE_URL: DATABASE_URL is required</code>, plus any other problem, in one go. In Phase 0 this schema also parsed <code>CLIENT_KEYS</code> and refused a client named <code>admin</code>; clients moved to the database in Phase 1.5.</li>
+</ol>
+</figure>
+
+<h3>Health: a public probe that touches the database</h3>
+<figure class="code" data-file="src/modules/health/health.service.ts" data-start="19">
+<script type="text/x-code">
+  async check(): Promise<HealthReport> {
+    try {
+      // Cheapest query-builder round trip: count on a table with a handful of rows.
+      await this.db.$count(toolProviders);
+    } catch (e) {
+      this.logger.error(`db check failed: ${e instanceof Error ? e.message : String(e)}`);
+      throw new ServiceUnavailableException({ code: 'DB_UNAVAILABLE', message: 'Database unreachable' });
+    }
+    return {
+      status: 'ok',
+      db: 'up',
+      version: VERSION,
+      uptimeSec: Math.round(process.uptime()),
+    };
+  }
+</script>
+<ol class="notes">
+  <li data-line="22">A real round trip to Postgres. In Phase 0 this was a hand-written SQL query; in Phase 1 it became Drizzle’s <code>$count</code>, because you asked for no raw SQL in code (chapter 02).</li>
+  <li data-line="25">The database being down is a <b>503</b> with code <code>DB_UNAVAILABLE</code>, not a crash. Docker’s health check sees “unhealthy”; the process keeps running and recovers by itself when Postgres comes back (tested by stopping Postgres).</li>
+  <li data-line="27">Only up/down, a version and uptime. The route has no key, so it must never reveal config.</li>
+</ol>
+</figure>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 2</span>Keys: who is calling</h2>
+<p>Every request (except health) carries <code>Authorization: Bearer &lt;key&gt;</code>. Vortex never stores the key itself, only its sha256 hash. A leaked database dump or <code>.env</code> then holds nothing you could call Vortex with.</p>
+
+<figure class="code" data-file="src/common/auth/key-hash.ts" data-start="4">
+<script type="text/x-code">
+/** sha256 hex of an API key. Only hashes are kept in config, never keys. */
+export function hashKey(key: string): string {
+  return createHash('sha256').update(key, 'utf8').digest('hex');
+}
+
+/** Constant-time compare of two sha256 hex digests. False on any malformed input. */
+export function safeEqualHex(a: string, b: string): boolean {
+  if (a.length !== 64 || b.length !== 64) return false;
+  const ab = Buffer.from(a, 'hex');
+  const bb = Buffer.from(b, 'hex');
+  // Buffer.from silently drops non-hex characters, so check decoded lengths too.
+  if (ab.length !== 32 || bb.length !== 32) return false;
+  return timingSafeEqual(ab, bb);
+}
+
+/** The token from `Authorization: Bearer <token>`, or null. */
+export function bearerToken(header: string | string[] | undefined): string | null {
+  if (typeof header !== 'string' || !header.startsWith(BEARER_PREFIX)) return null;
+  const token = header.slice(BEARER_PREFIX.length).trim();
+  return token.length > 0 ? token : null;
+}
+</script>
+<ol class="notes">
+  <li data-line="5">sha256 of the key. Keys are long random strings (32 random bytes), so a fast hash is fine: nobody can guess one by brute force. Passwords need slow hashes like bcrypt because people choose weak ones; generated keys don’t have that problem.</li>
+  <li data-line="10">Compare two hashes in <b>constant time</b>. A normal <code>===</code> stops at the first different character, so a very careful attacker could time responses and learn how many leading characters match.</li>
+  <li data-line="15"><code>Buffer.from('zz…', 'hex')</code> silently drops bad characters. Checking the decoded length makes malformed input simply “not equal” instead of a surprising match.</li>
+  <li data-line="16"><code>timingSafeEqual</code> from Node’s crypto: always compares all 32 bytes.</li>
+  <li data-line="20">Parses <code>Bearer &lt;token&gt;</code>. Anything else, including an empty token, is “no key”.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/common/auth/admin-auth.guard.ts" data-start="14">
+<script type="text/x-code">
+  canActivate(context: ExecutionContext): boolean {
+    const req = context.switchToHttp().getRequest<Request>();
+    const token = bearerToken(req.headers.authorization);
+    const expected = this.config.get('ADMIN_KEY_HASH', { infer: true });
+    if (!token || !expected || !safeEqualHex(hashKey(token), expected)) {
+      throw new UnauthorizedException({ code: 'UNAUTHORIZED', message: 'Admin key required' });
+    }
+    return true;
+  }
+</script>
+<ol class="notes">
+  <li data-line="14">A Nest <b>guard</b> runs before the route handler (and before pipes that validate the body). Returning true lets the request through; throwing stops it.</li>
+  <li data-line="17">The admin key’s hash lives in <code>.env</code> as <code>ADMIN_KEY_HASH</code>. <code>npm run keys:generate</code> prints a new admin key once, plus the hash to paste.</li>
+  <li data-line="18">If <code>ADMIN_KEY_HASH</code> is unset, every admin request fails. A missing setting never means “open”. The client guard is a separate class with its own lookup, which is why a client key can’t pass here and the admin key can’t act as a client.</li>
+</ol>
+</figure>
+
+<div class="tabs">
+  <section data-tab="Phase 0: keys in .env">
+    <pre class="plain">.env
+  CLIENT_KEYS      each client's name (mailmole, exprof) with the sha256 of its key
+  ADMIN_KEY_HASH   the sha256 of the admin key
+
+ClientAuthGuard: hash the token, compare it with EVERY configured hash,
+                 constant time, no early exit  →  { client: "mailmole" }</pre>
+    <p>Two known apps, written into config. The guard scanned the whole list every time so the response time didn’t depend on which entry matched. The working dev keys were left as comments in the gitignored <code>.env</code>.</p>
+  </section>
+  <section data-tab="Now (Phase 1.5): keys in the database">
+    <figure class="code" data-file="src/modules/clients/services/api-keys.service.ts" data-start="19">
+<script type="text/x-code">
+  /** Key format: vx_<prefix>_<secret>. The prefix identifies the key in lists and revocation. */
+  async issue(clientId: number, scopes: KeyScope[], opts: { label?: string; expiresAt?: Date } = {}): Promise<IssuedKey> {
+    const prefix = randomBytes(5).toString('hex');
+    const key = `vx_${prefix}_${randomBytes(32).toString('base64url')}`;
+    const row = await this.repo.insertKey({
+      clientId,
+      prefix,
+      hash: hashKey(key),
+      scopes: [...new Set(scopes)],
+      label: opts.label ?? null,
+      expiresAt: opts.expiresAt ?? null,
+    });
+    return { key, prefix: row.prefix, scopes: row.scopes, expiresAt: row.expiresAt };
+</script>
+<ol class="notes">
+  <li data-line="22">Keys look like <code>vx_&lt;prefix&gt;_&lt;secret&gt;</code>. The prefix is stored in plain text, so a list of keys can show “which key” and you can revoke one by prefix without ever seeing the secret again.</li>
+  <li data-line="26">Still only the hash. Lookup is now <code>WHERE hash = …</code> in <code>client_api_keys</code>. An attacker can’t steer that lookup without a sha256 preimage, so the constant-time scan from Phase 0 was no longer needed.</li>
+  <li data-line="27">Keys gained <b>scopes</b>: <code>run</code> (run agents, call tools) and <code>manage</code> (edit your own namespace). The admin key still works the Phase 0 way, through <code>ADMIN_KEY_HASH</code>.</li>
+</ol>
+</figure>
+  </section>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 3</span>The database: Drizzle, one schema file</h2>
+<p>You chose <b>Drizzle ORM</b> instead of Prisma (“we are going to use nestjs with drizzle”). Drizzle describes tables in TypeScript and gives a typed query builder; <code>drizzle-kit</code> turns schema changes into SQL migration files. Four choices made it fit:</p>
+<div class="table-wrap"><table>
+  <tr><th>Choice</th><th>Why</th></tr>
+  <tr><td>The whole schema is <b>one file</b>, <code>schema.ts</code></td><td>The project is ESM, which needs <code>.js</code> in relative imports. The drizzle-kit CLI loads the schema itself and tripped over those imports. One self-contained file avoids that.</td></tr>
+  <tr><td><code>casing: 'snake_case'</code></td><td>camelCase in TypeScript (<code>clientKey</code>), snake_case in Postgres (<code>client_key</code>). Must be set the same in <code>drizzle.config.ts</code> and the runtime client.</td></tr>
+  <tr><td>ids read as JS numbers</td><td>Postgres <code>bigint</code> would normally come back as a string or BigInt, and <code>JSON.stringify</code> throws on BigInt. MailMole needs a conversion layer for that; Vortex avoids it (safe up to 2<sup>53</sup>).</td></tr>
+  <tr><td>Tests compile with SWC</td><td>Vitest’s default compiler drops the decorator metadata Nest needs for dependency injection. (The unused <code>vite-tsconfig-paths</code> package was removed for breaking the test setup.)</td></tr>
+</table></div>
+
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="89">
+<script type="text/x-code">
+const id = () => bigint({ mode: 'number' }).primaryKey().generatedAlwaysAsIdentity();
+const createdAt = () => timestamp({ withTimezone: true }).notNull().defaultNow();
+const updatedAt = () =>
+  timestamp({ withTimezone: true })
+    .notNull()
+    .defaultNow()
+    .$onUpdate(() => new Date());
+</script>
+<ol class="notes">
+  <li data-line="89">Every table’s id: a <code>bigint</code> identity column (<code>GENERATED ALWAYS AS IDENTITY</code>), read as <code>number</code> (<code>mode: 'number'</code>).</li>
+  <li data-line="90">Timestamps are always <code>timestamptz</code> (with time zone), filled by Postgres.</li>
+  <li data-line="95"><code>$onUpdate</code> is applied by Drizzle when it builds an UPDATE: <code>updated_at</code> changes without anyone remembering to set it. It also matters later: the tool executor caches compiled JSON Schemas by <code>updatedAt</code> (chapter 02).</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/database/database.module.ts" data-start="36">
+<script type="text/x-code">
+    {
+      provide: DRIZZLE,
+      inject: [PG_POOL],
+      // casing must match drizzle.config.ts, or queries and migrations disagree on column names.
+      useFactory: (pool: pg.Pool) => drizzle({ client: pool, schema, casing: 'snake_case' }),
+    },
+</script>
+<ol class="notes">
+  <li data-line="38">Built from the <code>pg.Pool</code> provider above it, which also logs (instead of crashing on) an idle client error when Postgres restarts.</li>
+  <li data-line="39">If <code>casing</code> differed from <code>drizzle.config.ts</code>, migrations would create <code>client_key</code> while queries asked for <code>clientKey</code>.</li>
+  <li data-line="40"><code>schema</code> is passed in so the <b>relational API</b> works: <code>db.query.tools.findFirst({ with: { provider: true } })</code> loads a tool and its provider in one call. Later phases use it everywhere.</li>
+</ol>
+</figure>
+
+<h3>Migrations in production, without dev tools</h3>
+<p>MailMole had a gap: its production image couldn’t run migrations, because the migration tool is a dev dependency. Vortex closes it. The image ships the generated SQL in <code>drizzle/</code> and a tiny migrator that uses only <code>drizzle-orm</code> (a runtime dependency).</p>
+<figure class="code" data-file="Dockerfile" data-start="19" data-lang="text">
+<script type="text/x-code">
+COPY --from=builder /app/dist ./dist
+COPY drizzle ./drizzle
+USER node
+# Apply pending migrations (drizzle-orm migrator, no dev deps), then start.
+CMD ["sh", "-c", "node dist/modules/database/migrate.js && node dist/main.js"]
+</script>
+<ol class="notes">
+  <li data-line="20">The generated migrations are copied into the image. They are the only SQL in the repo.</li>
+  <li data-line="21">The container runs as the unprivileged <code>node</code> user, not root.</li>
+  <li data-line="23">Migrate, then start. <code>migrate.js</code> records what it applied in <code>drizzle.__drizzle_migrations</code>, so a restart applies nothing twice. The log shows <code>migrations applied</code>.</li>
+</ol>
+</figure>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 4</span>The 8 tables, in three groups</h2>
+<p>Each group answers one question. Groups ① and ② change rarely: an admin writes them when setting up a tool or an agent. Group ③ is written on <b>every run</b> and is the only part that grows all the time.</p>
+
+<pre class="plain">① WHAT TOOLS EXIST?          ② WHAT IS EACH AGENT, AND WHAT IS IT WIRED TO?     ③ WHAT HAPPENED?
+   (the capabilities)            (the configuration)                              (the history)
+
+  tool_providers ──1:N──► tools ◄────────────┐
+                            ▲                │
+                            │ tool_id        │ tool_id
+                            │                │
+                     agent_inputs      agent_tools
+                            ▲                ▲
+                            │ agent_id       │ agent_id
+                            └──── agents ────┘
+                                    │
+                         ┌──────────┼──────────────┐
+                         ▼          ▼              ▼
+               agent_revisions   agent_runs ──1:N──► agent_run_steps</pre>
+
+<p>One running example for all of them: the <code>mailmole.thread-labeler</code> agent from the plan. It reads one email thread and returns 1–3 labels.</p>
+
+<div class="map" data-hint="Click any table. The 8 outlined in green are Phase 0’s. The bottom row was added by later migrations, shown so you can place them.">
+  <div class="map-grid">
+    <div class="map-label">① What tools exist? (capabilities)</div>
+    <div class="map-row">
+      <button class="node store new">tool_providers<small>a service that hosts tools</small><span class="info"><p><b>Holds:</b> where a product lives (<code>base_url</code>), who owns it, which secret signs calls to it, timeout, an <code>enabled</code> kill switch.</p><p><b>Example:</b> <code>mailmole</code> → <code>http://localhost:3123/api/internal/agent-tools</code>.</p><p><b>Why separate from tools:</b> URL, secret and owner belong to the <em>service</em>. Without this table, 20 tools would each repeat them, and moving MailMole would mean editing 20 rows.</p><p><b>During a run:</b> read only, when a tool call is built.</p></span></button>
+      <button class="node store new">tools<small>one callable endpoint</small><span class="info"><p><b>Holds:</b> <code>key</code> (<code>mailmole.threads.get</code>), <code>path</code>, a <code>description</code> for the model, <code>args_schema</code>, <code>result_schema</code>, <code>max_result_chars</code>, <code>enabled</code>.</p><p><b>Knows nothing about agents.</b> Whether a tool is fetched before the model or chosen by it is decided by the mapping tables in group ②.</p></span></button>
+    </div>
+    <div class="map-arrow">▲ tool_id (both mappings point at tools)</div>
+    <div class="map-label">② What is each agent, and what is it wired to? (configuration)</div>
+    <div class="map-row">
+      <button class="node store new">agents<small>how to think, what to return</small><span class="info"><p><b>Holds:</b> key, owner, instructions (prompt template), output mode + schema, fallback output, model settings, limits, <code>enabled</code>, <code>revision</code>.</p><p><b>Holds nothing about where data comes from.</b> That’s the “isolated agent” idea: inputs and tools are separate tables.</p><p><b>During a run:</b> read at the start of every run.</p></span></button>
+      <button class="node store new">agent_inputs<small>what it receives, from where</small><span class="info"><p>One row per named input, with <b>exactly one source</b>: <code>USER</code> (the caller sends it), <code>DEFAULT</code> (a fixed value), <code>SYSTEM</code> (<code>now</code>, <code>timezone</code>), <code>TOOL</code> (Vortex calls a tool <b>before</b> the model).</p><p>Plus trust (only <code>TRUSTED</code> values may enter the instructions), whether the model sees it, a size cap, and whether the caller may override a default or tool value.</p></span></button>
+      <button class="node store new">agent_tools<small>tools the model may choose</small><span class="info"><p>Tools <b>offered</b> to the model during the run. The model decides whether to call them. <code>expose_as</code> is the short name it sees (<code>search_mail</code>); <code>max_calls</code> caps calls per run.</p><p>Table 4 vs table 5: <code>agent_inputs</code> = Vortex gets this <b>before</b> the model runs. <code>agent_tools</code> = the model <b>may ask</b> for this while it runs.</p></span></button>
+      <button class="node store new">agent_revisions<small>every saved version</small><span class="info"><p>Append-only. Each save writes one row with the <b>whole</b> definition (agent + inputs + tools) as one JSON <code>snapshot</code>, and bumps <code>agents.revision</code>.</p><p>Used to answer “what did the labeler look like when run 9182 happened?”, to diff two versions, and to roll back by re-saving an old snapshot.</p><p><b>During a run:</b> not touched.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ agent_id + agent_revision</div>
+    <div class="map-label">③ What happened? (history, metadata only)</div>
+    <div class="map-row">
+      <button class="node store new">agent_runs<small>one row per execution</small><span class="info"><p>Who asked, for which user (<code>subject</code>, an opaque id like <code>user:42</code>), which agent and revision, status, fail reason, LLM provider/model, tokens, latency.</p><p><b>Never content:</b> no prompts, no mail, no outputs. Vortex must not become a second copy of private data.</p></span></button>
+      <button class="node store new">agent_run_steps<small>the timeline inside a run</small><span class="info"><p>One row per step: <code>INPUT</code>, <code>TOOL_CALL</code>, <code>LLM_CALL</code>, <code>VALIDATION</code>, <code>GUARD</code>. Did it succeed, a short code (<code>TIMEOUT</code>), how long, and how <b>big</b> the result was. Size only, never the result.</p></span></button>
+    </div>
+    <div class="map-arrow">later migrations added</div>
+    <div class="map-label">Not in Phase 0</div>
+    <div class="map-row">
+      <button class="node core">clients · client_api_keys · secrets<small>0002, Phase 1.5</small><span class="info"><p>Apps and their keys moved from <code>.env</code> into the database; <code>secrets</code> holds app-owned signing secrets, encrypted (AES-256-GCM). Every <code>client_key</code> text column became a foreign key to <code>clients</code> (<code>0002</code> adds, <code>0003</code> drops the old columns). Chapter 03.</p></span></button>
+      <button class="node core">agent_calls<small>0005, S2</small><span class="info"><p>Other agents the model may call like tools. The child runs as a sub-run (<code>agent_runs.parent_run_id</code>, <code>depth</code>). Chapter 09.</p></span></button>
+      <button class="node core">sessions · session_turns · session_events<small>0006, S3</small><span class="info"><p>CHAT conversations. The one deliberate exception to “no content”: the transcript is stored, <b>encrypted</b>, with retention. Chapter 10.</p></span></button>
+    </div>
+  </div>
+</div>
+
+<!-- ---------------- group 1 ---------------- -->
+<h3>1. <code>tool_providers</code>: which service hosts the tools?</h3>
+<p>A tool is an HTTP endpoint on some product. To call it, Vortex needs three things that belong to the <b>service</b>, not to each tool: where it lives, how to sign requests so the product trusts them, and who owns it.</p>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="149">
+<script type="text/x-code">
+/** A product service that hosts tools. Belongs to exactly one client. */
+export const toolProviders = pgTable('tool_providers', {
+  id: id(),
+  key: text().notNull().unique(), // '<owner>' or '<owner>-<name>', e.g. 'mailmole', 'mailmole-crm'
+  ownerClientId: bigint({ mode: 'number' })
+    .notNull()
+    .references(() => clients.id), // no cascade: a client with providers can't be deleted by accident
+  kind: providerKind().notNull().default('http'),
+  baseUrl: text().notNull(), // http kind: 'http://localhost:3123/api/internal/agent-tools'
+  secretRef: text(), // 'env:NAME' (platform admin only) | 'db:<name>' (owner's secrets). Never the secret.
+  config: jsonb().notNull().default({}), // adapter settings for non-http kinds
+  timeoutMs: integer().notNull().default(5000),
+  enabled: boolean().notNull().default(true),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+});
+</script>
+<ol class="notes">
+  <li data-line="152">Unique name. Phase 0: just <code>'mailmole'</code>. Since Phase 1.5 it must sit in the owner’s namespace: <code>mailmole</code> or <code>mailmole-crm</code>.</li>
+  <li data-line="153"><b>The security boundary.</b> An agent may only use tools whose provider belongs to its own client, so ExProf can never read MailMole’s mail. Phase 0 stored this as a text column <code>client_key</code>; migrations <code>0002</code>/<code>0003</code> turned it into a foreign key to <code>clients</code>.</li>
+  <li data-line="155">No cascade: deleting a client that still owns providers is refused, instead of silently deleting its tools.</li>
+  <li data-line="156">Added in <code>0002</code>: how tools are invoked. Only <code>http</code> (the signed tool contract) has an adapter so far.</li>
+  <li data-line="157">Every tool path is appended to this.</li>
+  <li data-line="158"><b>The name of a secret, never the secret.</b> Phase 0 had <code>secret_env_var = 'TOOLS_SECRET_MAILMOLE'</code>: the name of an env variable read at call time. A database dump or backup never contained the signing key. Phase 1.5 generalized it to <code>secret_ref</code>: <code>db:&lt;name&gt;</code> (an encrypted, app-owned secret) or <code>env:NAME</code> (admin only).</li>
+  <li data-line="160">How long Vortex waits for this service before giving up.</li>
+  <li data-line="161">Kill switch. If MailMole misbehaves, one update stops every tool it hosts.</li>
+</ol>
+</figure>
+
+<h3>2. <code>tools</code>: what exactly can be called?</h3>
+<p>The model needs a <b>name, a description and an argument schema</b> to decide whether and how to call a tool. Vortex needs a <b>path</b> to call it and a <b>result schema</b> to check what comes back. This table is the catalogue.</p>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="166">
+<script type="text/x-code">
+/** One read-only HTTP endpoint on a provider. */
+export const tools = pgTable(
+  'tools',
+  {
+    id: id(),
+    key: text().notNull().unique(), // 'mailmole.threads.get'
+    providerId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => toolProviders.id),
+    path: text().notNull(), // '/threads.get'
+    description: text().notNull(), // shown to the model when used on demand
+    argsSchema: jsonb().notNull(), // JSON Schema
+    resultSchema: jsonb().notNull(), // JSON Schema
+    maxResultChars: integer().notNull().default(12000),
+    scope: toolScope().notNull().default('user'),
+    enabled: boolean().notNull().default(true),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index('tools_provider_id_idx').on(t.providerId)],
+);
+</script>
+<ol class="notes">
+  <li data-line="171">Globally unique and prefixed with the provider: <code>mailmole.threads.get</code>. You can tell the owner from the name.</li>
+  <li data-line="172">Foreign key to <code>tool_providers</code>: the tool inherits base URL, secret, timeout and owner from it.</li>
+  <li data-line="175">Full URL = <code>base_url + path</code>.</li>
+  <li data-line="176">Sent to the model when the tool is offered on demand (Phase 3). A good description is what makes the model pick the right tool.</li>
+  <li data-line="177">Used <b>twice</b>: Vortex validates arguments <em>before</em> calling (a bad call never leaves Vortex), and it is the parameter list the model sees.</li>
+  <li data-line="178">If MailMole returns something unexpected, Vortex catches it here instead of passing junk to the model.</li>
+  <li data-line="179">Results are cut to this many characters before they reach the model. Limits cost, and stops one huge thread from filling the context. (Chapter 02: the cutting happens when the prompt is built, not in the executor.)</li>
+  <li data-line="180">Added in <code>0002</code>: <code>user</code> tools answer for one end user and need a subject; <code>service</code> tools don’t.</li>
+  <li data-line="185">An index on the foreign key: “all tools of provider 1” is a fast lookup.</li>
+</ol>
+</figure>
+<pre class="plain">id=10  key=mailmole.threads.get     provider_id=1  path=/threads.get
+id=11  key=mailmole.threads.search  provider_id=1  path=/threads.search</pre>
+
+<!-- ---------------- group 2 ---------------- -->
+<h3>3. <code>agents</code>: the agent itself, kept separate</h3>
+<p>The “isolated agent” from your design. It holds only <b>how to think and what to return</b>, nothing about where data comes from.</p>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="190">
+<script type="text/x-code">
+export const agents = pgTable(
+  'agents',
+  {
+    id: id(),
+    key: text().notNull().unique(), // '<owner client>.<name>', e.g. 'mailmole.thread-labeler'
+    ownerClientId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => clients.id), // only the owner may run it (grants: later)
+    description: text().notNull(),
+    instructions: text().notNull(), // {{input.x}} allowed for TRUSTED inputs only
+    kind: agentKind().notNull().default('TASK'),
+    outputMode: outputMode().notNull(),
+    delivery: agentDelivery().notNull().default('response'),
+    memory: jsonb(), // CHAT only: { maxTurns, maxTokens, retentionDays }
+    outputSchema: jsonb(), // required when outputMode = JSON
+    fallbackOutput: jsonb().notNull(),
+    model: jsonb().notNull().default({}), // { provider?, model?, temperature?, maxTokens? }
+    limits: jsonb().notNull().default({}), // { maxSteps?, maxToolCallsPerStep?, maxRetries?, ... }
+    enabled: boolean().notNull().default(true),
+    revision: integer().notNull().default(1), // bumped on every save
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+);
+</script>
+<ol class="notes">
+  <li data-line="194">What callers pass in <code>POST /v1/runs</code>. It must start with the owner’s name plus a dot. In Phase 0 the <b>database</b> enforced that (<code>agents_key_namespace_chk</code>); since Phase 1 the save validator does.</li>
+  <li data-line="195">Only the owner may run it. Phase 0: text <code>client_key</code>; now a foreign key (<code>0002</code>/<code>0003</code>).</li>
+  <li data-line="198">For humans now; later used to describe agents to other agents.</li>
+  <li data-line="199">The prompt template, e.g. <em>“Classify into 1–3 labels from {{input.labels}}”</em>. Only <b>trusted</b> inputs may be placed in it (checked at save, Phase 2).</li>
+  <li data-line="200">Added in <code>0006</code> (S3): <code>TASK</code> or <code>CHAT</code>. <code>delivery</code> (line 202) came in <code>0004</code> (S1, streaming); <code>memory</code> (line 203) in <code>0006</code>.</li>
+  <li data-line="204">Required when the mode is JSON. Phase 0: a CHECK constraint (<code>agents_json_output_has_schema_chk</code>); now the validator. The model’s answer must match it, or the run retries and then falls back.</li>
+  <li data-line="205">What the caller gets when anything fails, e.g. <code>{"labels": []}</code>. Callers <b>always</b> receive a usable value.</li>
+  <li data-line="206"><code>model</code> and <code>limits</code> are <code>jsonb</code>: <code>{ temperature: 0.1, maxTokens: 200 }</code>, <code>{ maxRetries, timeoutMs, maxSteps… }</code>. Flexible, but the database can’t check what’s inside, so the save validator must.</li>
+  <li data-line="209">Goes up by 1 on every save. Each run records which revision it used.</li>
+</ol>
+</figure>
+<p><b>Why no “inputs” or “tools” columns?</b> An agent has any number of each, and each has its own settings. Lists like that belong in their own tables.</p>
+
+<h3>4. <code>agent_inputs</code>: what the agent receives, and where each value comes from</h3>
+<p>The heart of your design: <em>“inputs are mandatory; some come from the user, some are defaults, some the system knows, and some always come from a tool call.”</em> Each row is one named input with <b>exactly one source</b>.</p>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="215">
+<script type="text/x-code">
+/** A named value the agent receives. Exactly one source per input (plan § 4). */
+export const agentInputs = pgTable(
+  'agent_inputs',
+  {
+    id: id(),
+    agentId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => agents.id, { onDelete: 'cascade' }),
+    name: text().notNull(), // 'thread'
+    description: text(),
+    source: inputSource().notNull(),
+    schema: jsonb().notNull(), // JSON Schema of the value
+    required: boolean().notNull().default(true),
+    trust: inputTrust().notNull(),
+    exposeToModel: boolean().notNull().default(true),
+    maxChars: integer().notNull().default(12000),
+    overridable: boolean().notNull().default(false), // DEFAULT/TOOL: caller may supply the value instead
+    defaultValue: jsonb(), // DEFAULT only
+    systemKey: systemInputKey(), // SYSTEM only
+    toolId: bigint({ mode: 'number' }).references(() => tools.id), // TOOL only
+    argsMapping: jsonb(), // TOOL only: { "threadId": { "$from": "input.threadId" } }
+  },
+  (t) => [
+    uniqueIndex('agent_inputs_agent_name_uq').on(t.agentId, t.name),
+    index('agent_inputs_tool_id_idx').on(t.toolId),
+  ],
+);
+</script>
+<ol class="notes">
+  <li data-line="222">Cascade: an agent’s inputs only make sense with the agent. Deleting the agent removes them.</li>
+  <li data-line="225"><code>USER</code> / <code>DEFAULT</code> / <code>SYSTEM</code> / <code>TOOL</code>. Decides how the resolver fills the value (Phase 2).</li>
+  <li data-line="226">JSON Schema the final value must match, whatever its source.</li>
+  <li data-line="227">If required and the value can’t be found, the run stops <b>before</b> any model call. No tokens spent.</li>
+  <li data-line="228">Only <code>TRUSTED</code> inputs may appear inside the instructions. <code>UNTRUSTED</code> ones (user text, tool results) go into a separate data block, after an injection scan.</li>
+  <li data-line="229">False for values only needed to build tool arguments, like <code>threadId</code>. The model doesn’t need the raw id.</li>
+  <li data-line="231">For <code>DEFAULT</code>/<code>TOOL</code> inputs: if the caller already sent the value, use theirs and skip the default or the tool call. The “smart” shortcut.</li>
+  <li data-line="232">Lines 232–235 are source-specific: <code>default_value</code> for DEFAULT, <code>system_key</code> for SYSTEM, <code>tool_id</code> + <code>args_mapping</code> for TOOL. The “exactly one source” rule ties them together (see the tabs below).</li>
+  <li data-line="238">Unique <code>(agent_id, name)</code>: no two inputs with the same name on one agent.</li>
+</ol>
+</figure>
+
+<div class="tabs">
+  <section data-tab="Phase 0: the database enforced it">
+    <p>Phase 0 put the source rules into Postgres as CHECK constraints, and the e2e tests proved each one rejects a bad row:</p>
+    <figure class="code" data-file="drizzle/0000_init.sql" data-start="24" data-lang="sql">
+<script type="text/x-code">
+	CONSTRAINT "agent_inputs_tool_fields_chk" CHECK (("agent_inputs"."source" = 'TOOL') = ("agent_inputs"."tool_id" IS NOT NULL AND "agent_inputs"."args_mapping" IS NOT NULL)),
+	CONSTRAINT "agent_inputs_tool_fields_absent_chk" CHECK ("agent_inputs"."source" = 'TOOL' OR ("agent_inputs"."tool_id" IS NULL AND "agent_inputs"."args_mapping" IS NULL)),
+	CONSTRAINT "agent_inputs_system_key_chk" CHECK (("agent_inputs"."source" = 'SYSTEM') = ("agent_inputs"."system_key" IS NOT NULL)),
+	CONSTRAINT "agent_inputs_default_value_chk" CHECK (("agent_inputs"."source" = 'DEFAULT') = ("agent_inputs"."default_value" IS NOT NULL)),
+	CONSTRAINT "agent_inputs_overridable_chk" CHECK (NOT "agent_inputs"."overridable" OR "agent_inputs"."source" IN ('DEFAULT', 'TOOL')),
+	CONSTRAINT "agent_inputs_max_chars_chk" CHECK ("agent_inputs"."max_chars" > 0)
+</script>
+<ol class="notes">
+  <li data-line="24">“Source is TOOL” is true exactly when both <code>tool_id</code> and <code>args_mapping</code> are set. A TOOL input without a tool, or a USER input with one, is rejected.</li>
+  <li data-line="26">SYSTEM ⇔ has a <code>system_key</code>.</li>
+  <li data-line="27">DEFAULT ⇔ has a <code>default_value</code>. Any other source with a default is rejected.</li>
+  <li data-line="28">Only DEFAULT or TOOL inputs may be <code>overridable</code>. A USER input is already the caller’s value; a SYSTEM value must never be supplied by a caller.</li>
+</ol>
+</figure>
+  </section>
+  <section data-tab="Now: the validator enforces it">
+    <p>In Phase 1 you asked for no raw SQL in code. A CHECK constraint is SQL, and Drizzle’s <code>check()</code> only accepts a <code>sql`…`</code> template. So migration <code>0001_drop_check_constraints</code> removed all 12, and the same rules now run in <code>AgentValidatorService</code> before anything is saved (chapter 02 tells the story).</p>
+    <p>The database still enforces types, NOT NULL, UNIQUE, foreign keys and enums. The cost: a manual <code>INSERT</code> in a database console now bypasses the rules. All writes go through the API, so in practice they always run.</p>
+  </section>
+</div>
+
+<p>The labeler’s three inputs:</p>
+<pre class="plain">name=threadId  source=USER     schema={type:integer}  trust=UNTRUSTED  expose_to_model=false
+name=labels    source=DEFAULT  default_value=["Finance","Bills",…]  trust=TRUSTED
+name=thread    source=TOOL     tool_id=10 (threads.get)
+               args_mapping={"threadId":{"$from":"input.threadId"},"maxMessages":5}  trust=UNTRUSTED</pre>
+<p><code>{"$from": "input.threadId"}</code> means <b>the <code>thread</code> input depends on <code>threadId</code></b>. Before the model runs, the resolver fills inputs in dependency order:</p>
+<pre class="plain">threadId (from the caller) ──► thread (call threads.get with threadId=881) ──► model
+labels   (default)         ──────────────────────────────────────────────────► model</pre>
+
+<h3>5. <code>agent_tools</code>: tools the model may choose to call</h3>
+<p>Your “agent’s choice” tools. Nothing is called up front. These tools are <b>offered</b> to the model, which decides during the run whether to use them.</p>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="243">
+<script type="text/x-code">
+/** On-demand tool: the MODEL chooses whether to call it during the run. */
+export const agentTools = pgTable(
+  'agent_tools',
+  {
+    id: id(),
+    agentId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => agents.id, { onDelete: 'cascade' }),
+    toolId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => tools.id),
+    exposeAs: text().notNull(), // name the model sees: 'search_mail'
+    descriptionOverride: text(),
+    maxCalls: integer().notNull().default(3), // per run
+    surface: jsonb().$type<{ kind: string; idPath?: string }>(), // artifact settings (null: result only goes to the model)
+  },
+  (t) => [
+    uniqueIndex('agent_tools_agent_expose_as_uq').on(t.agentId, t.exposeAs),
+    uniqueIndex('agent_tools_agent_tool_uq').on(t.agentId, t.toolId),
+    index('agent_tools_tool_id_idx').on(t.toolId),
+  ],
+);
+</script>
+<ol class="notes">
+  <li data-line="253">Points at the same <code>tools</code> table as <code>agent_inputs.tool_id</code>. One tool, two possible uses.</li>
+  <li data-line="254">The name the <b>model</b> sees: <code>search_mail</code> instead of <code>mailmole.threads.search</code>. Short names help the model, and LLM APIs restrict tool-name characters. Phase 0 checked <code>^[a-z][a-z0-9_]{0,63}$</code> in the database; now the save validator does.</li>
+  <li data-line="255">Rephrase the tool for this agent without changing the shared tool row.</li>
+  <li data-line="256">Per-run limit (default 3). Stops the model from calling <code>search_mail</code> 40 times.</li>
+  <li data-line="257">Added in <code>0007</code> (S4, artifacts): also send this tool’s result to the app as typed data. Chapter 11.</li>
+  <li data-line="260">Unique per agent twice over: no two tools with the same model-facing name, and the same tool can’t be mapped twice.</li>
+</ol>
+</figure>
+<p>The labeler has <b>no rows</b> here: it’s a task agent. <code>mail-qa</code> has two:</p>
+<pre class="plain">agent=mail-qa  tool=threads.search  expose_as=search_mail  max_calls=3
+agent=mail-qa  tool=threads.get     expose_as=read_thread  max_calls=4</pre>
+<div class="callout"><span class="t">Same tool, used two ways</span><code>threads.get</code> (tool 10) is a <b>TOOL input</b> for the labeler and an <b>on-demand tool</b> for mail-qa. That is why tools are separate from the mappings. <code>agent_inputs</code> = “<b>Vortex</b> gets this before the model runs”. <code>agent_tools</code> = “the <b>model</b> may ask for this while it runs”.</div>
+
+<h3>6. <code>agent_revisions</code>: what did the agent look like on that day?</h3>
+<p>Agents live in the database and get edited with no deploy. Last Tuesday the labeler started tagging everything “Promotions”. Was it the prompt? Did someone change <code>maxMessages</code>? Without history nobody can tell, because the live rows were overwritten.</p>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="292">
+<script type="text/x-code">
+/** Append-only snapshot of the full definition document on every save. */
+export const agentRevisions = pgTable(
+  'agent_revisions',
+  {
+    id: id(),
+    agentId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => agents.id, { onDelete: 'cascade' }),
+    revision: integer().notNull(),
+    snapshot: jsonb().notNull(), // agent + inputs + tools exactly as saved
+    createdBy: text().notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex('agent_revisions_agent_revision_uq').on(t.agentId, t.revision)],
+);
+</script>
+<ol class="notes">
+  <li data-line="292">Append-only: rows are inserted, never updated. Each save, in one transaction: update <code>agents</code>, <code>agent_inputs</code>, <code>agent_tools</code>; bump <code>agents.revision</code> (3 → 4); insert one row here.</li>
+  <li data-line="301">The <b>full</b> definition (agent, all inputs, all tools) as one JSON document.</li>
+  <li data-line="302">Who saved it (the admin, or since Phase 1.5 the app’s key).</li>
+  <li data-line="305">Revision 4 of the labeler exists exactly once.</li>
+</ol>
+</figure>
+<ul>
+  <li><b>Debugging:</b> every run records <code>agent_revision</code>. Look up that snapshot to see exactly what ran.</li>
+  <li><b>Rollback:</b> re-save the snapshot of revision 3. It becomes revision 5, identical to 3. History is never rewritten.</li>
+  <li><b>Diffing:</b> compare the JSON of revisions 3 and 4.</li>
+</ul>
+<p><b>Why a snapshot, not versioned rows in every table?</b> Much simpler for v1: the live tables stay “current only”, and history is one JSON blob per save. The cost: you can’t easily ask SQL “which revisions used tool 10?”. Fine at this size.</p>
+
+<!-- ---------------- group 3 ---------------- -->
+<h3>7. <code>agent_runs</code>: one row per execution</h3>
+<p>You need to answer: how many runs failed today? What does user 42 cost? Is the labeler slow? Which revision produced this bad output? And answer them <b>without storing mail</b>, so Vortex never becomes a second copy of private data.</p>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="310">
+<script type="text/x-code">
+export const agentRuns = pgTable(
+  'agent_runs',
+  {
+    id: id(),
+    agentId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => agents.id), // no cascade: run history outlives agent edits; disable agents instead of deleting
+    agentRevision: integer().notNull(),
+    clientId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => clients.id),
+    subject: text().notNull(), // opaque end-user id from the client, e.g. 'user:42'
+    // Sub-runs (agent calls): the run whose model called this agent; depth 0 = called by an app.
+    parentRunId: bigint({ mode: 'number' }).references((): AnyPgColumn => agentRuns.id, { onDelete: 'set null' }),
+    depth: integer().notNull().default(0),
+    status: runStatus().notNull().default('RUNNING'),
+    failReason: text(),
+    provider: text(),
+    model: text(),
+    promptTokens: integer().notNull().default(0),
+    completionTokens: integer().notNull().default(0),
+    latencyMs: integer(),
+    createdAt: createdAt(),
+    finishedAt: timestamp({ withTimezone: true }),
+  },
+  (t) => [
+    index('agent_runs_agent_created_idx').on(t.agentId, t.createdAt.desc()),
+    index('agent_runs_client_id_created_idx').on(t.clientId, t.createdAt.desc()),
+    index('agent_runs_client_id_subject_created_idx').on(t.clientId, t.subject, t.createdAt.desc()),
+    index('agent_runs_parent_run_id_idx').on(t.parentRunId),
+  ],
+);
+</script>
+<ol class="notes">
+  <li data-line="316"><b>No cascade.</b> Postgres refuses to delete an agent that has runs. You disable it instead. Deleting an agent should never silently erase history.</li>
+  <li data-line="317">Joins to <code>agent_revisions</code>: exactly which version ran.</li>
+  <li data-line="318">Who asked. Phase 0: text <code>client_key</code>; now a foreign key.</li>
+  <li data-line="321">For whom: an opaque id from the client. Vortex never learns emails or names.</li>
+  <li data-line="323">Added in <code>0005</code> (S2): a run started by another agent’s model points at its parent. <code>depth</code> 0 = called by an app.</li>
+  <li data-line="325"><code>RUNNING</code> → <code>SUCCEEDED</code> / <code>FAILED</code> / <code>REFUSED</code> / <code>INPUT_UNRESOLVED</code> (and <code>CANCELLED</code>, added in <code>0004</code>). A <code>RUNNING</code> row with no <code>finished_at</code> long after it started means a crash mid-run.</li>
+  <li data-line="326">e.g. <code>thread: NOT_FOUND</code>, <code>max_steps</code>, <code>injection-suspected</code>.</li>
+  <li data-line="327">Which LLM actually answered. With a fallback chain, it may not be the first choice.</li>
+  <li data-line="329">Tokens = cost. <code>latency_ms</code> = speed.</li>
+  <li data-line="336">Indexes match the expected questions: newest runs per agent, per client, and per client + user.</li>
+</ol>
+</figure>
+
+<h3>8. <code>agent_run_steps</code>: the timeline inside one run</h3>
+<p>A run says “FAILED after 9 seconds”. <b>Why?</b> Did the <code>thread</code> tool time out? Did the model call <code>search_mail</code> three times and hit the limit? Did output validation fail twice? Steps answer that, again without content.</p>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="343">
+<script type="text/x-code">
+export const agentRunSteps = pgTable(
+  'agent_run_steps',
+  {
+    id: id(),
+    runId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => agentRuns.id, { onDelete: 'cascade' }),
+    idx: integer().notNull(),
+    kind: stepKind().notNull(),
+    name: text().notNull(), // input name, tool key, called agent key, provider, validator
+    origin: callOrigin(), // TOOL_CALL / AGENT_CALL
+    ok: boolean().notNull(),
+    code: text(), // error/refusal code
+    ms: integer(),
+    bytes: integer(), // size of the result/output, never the content
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex('agent_run_steps_run_idx_uq').on(t.runId, t.idx),
+  ],
+);
+</script>
+<ol class="notes">
+  <li data-line="349">Cascade: steps belong to their run.</li>
+  <li data-line="350">Order within the run: 0, 1, 2… Unique together with <code>run_id</code> (line 361).</li>
+  <li data-line="351"><code>INPUT</code> / <code>TOOL_CALL</code> / <code>LLM_CALL</code> / <code>VALIDATION</code> / <code>GUARD</code> (<code>AGENT_CALL</code> added in <code>0005</code>).</li>
+  <li data-line="352">Input name, tool key, LLM provider name or validator name.</li>
+  <li data-line="353">For tool calls: <code>PREFETCH</code> (Vortex called it before the model) or <code>MODEL</code> (the model chose it). Phase 0’s database enforced “set exactly for tool calls”; dropped with the other checks.</li>
+  <li data-line="355">A short code like <code>TIMEOUT</code> or <code>SCHEMA_INVALID</code>.</li>
+  <li data-line="357">How <b>big</b> the result was. Size only. Storing results would make Vortex a second store of everyone’s mail, outside MailMole’s restricted-contact rules. For full detail while developing there is <code>dry-run</code>, which returns everything in the response and saves nothing (off in production).</li>
+</ol>
+</figure>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 4</span>One run through all 8 tables</h2>
+<p>Phase 0 only created the tables. Phase 2 wrote the code that fills group ③. This is the class that does it, so you can see how little is written per run:</p>
+
+<figure class="code" data-file="src/modules/runtime/services/run-sinks.ts" data-start="6">
+<script type="text/x-code">
+/** Real runs: metadata rows only (agent_runs + agent_run_steps). Content is never written. */
+export class DbRunSink implements RunSink {
+  private runId: number | null = null;
+  private idx = 0;
+
+  constructor(private readonly db: Database) {}
+
+  async start(meta: RunStartMeta): Promise<number> {
+    const [row] = await this.db.insert(agentRuns).values({ ...meta, status: 'RUNNING' }).returning({ id: agentRuns.id });
+    this.runId = row.id;
+    return row.id;
+  }
+
+  async step(s: StepRecord): Promise<void> {
+    if (this.runId === null) return;
+    const idx = this.idx++; // assigned synchronously: parallel tool steps keep distinct indexes
+    await this.db.insert(agentRunSteps).values({
+      runId: this.runId,
+      idx,
+      kind: s.kind,
+      name: s.name,
+      origin: s.origin ?? null,
+      ok: s.ok,
+      code: s.code ?? null,
+      ms: s.ms ?? null,
+      bytes: s.bytes ?? null,
+    });
+  }
+</script>
+<ol class="notes">
+  <li data-line="6">“Metadata rows only. Content is never written.” The Phase 0 privacy rule, enforced by what this class is able to write.</li>
+  <li data-line="14">One <code>INSERT … RETURNING id</code> through the query builder: the run row starts as <code>RUNNING</code>.</li>
+  <li data-line="21">The step index is taken <b>before</b> the <code>await</code>. If the model asks for two tools at once, both steps get distinct indexes, so the <code>(run_id, idx)</code> unique index never collides.</li>
+  <li data-line="22">The whole step row: kind, name, origin, ok, code, ms, bytes. There is no field that could hold a tool result.</li>
+</ol>
+</figure>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "One labeler run, table by table",
+  "subtitle": "POST /v1/runs for mailmole.thread-labeler, thread 881, as the code does it today",
+  "intro": "Groups ① and ② are **read**; group ③ is **written**. `agent_revisions` is never touched during a run. Press **Next**, or click any arrow.",
+  "lanes": [
+    {"id": "app", "label": "MailMole", "sub": "backend"},
+    {"id": "vx", "label": "Vortex", "sub": "runtime"},
+    {"id": "defs", "label": "Tables ① ②", "sub": "tools, agents, mappings"},
+    {"id": "hist", "label": "Tables ③", "sub": "runs, steps"},
+    {"id": "tool", "label": "MailMole tool", "sub": "/agent-tools"},
+    {"id": "llm", "label": "Model", "sub": "LLM gateway"}
+  ],
+  "steps": [
+    {"from": "app", "to": "vx", "label": "POST /v1/runs", "title": "MailMole asks for labels", "note": "With its client key. `subject` is MailMole's opaque id for the user; Vortex never sees an email address.", "payload": {"agent": "mailmole.thread-labeler", "subject": "user:42", "inputs": {"threadId": 881}}},
+    {"from": "vx", "to": "defs", "label": "READ agents + inputs + tools", "title": "Load the definition", "note": "One relational query: the `agents` row with its `agent_inputs` and `agent_tools`. Checks: the agent exists, belongs to the caller, is enabled. Another client's agent looks exactly like a missing one.", "where": "runtime.service.ts:122"},
+    {"from": "defs", "to": "vx", "label": "revision 4, 3 inputs, 0 tools", "kind": "return", "title": "The labeler, revision 4", "payload": {"key": "mailmole.thread-labeler", "revision": 4, "inputs": ["threadId (USER)", "labels (DEFAULT)", "thread (TOOL → tool 10)"], "tools": []}},
+    {"from": "vx", "to": "vx", "label": "USER + DEFAULT inputs", "title": "Caller and default values", "note": "`threadId` came from the caller and matches `{type: integer}`; `labels` takes its default. A missing or invalid value here is a **400 with no run row**, so the table holds real executions only.", "where": "runtime.service.ts:144"},
+    {"from": "vx", "to": "hist", "label": "INSERT agent_runs", "title": "The run is recorded from here", "payload": {"id": 9182, "agent_id": 3, "agent_revision": 4, "client_id": 1, "subject": "user:42", "status": "RUNNING"}, "where": "run-sinks.ts:14"},
+    {"from": "vx", "to": "defs", "label": "READ tools + tool_providers", "title": "Resolve the TOOL input `thread`", "note": "`args_mapping` `{threadId: {$from: input.threadId}, maxMessages: 5}` becomes `{threadId: 881, maxMessages: 5}`. The executor loads tool 10 with its provider: path, args schema, base URL, secret reference, timeout. Args are validated before any HTTP call."},
+    {"from": "vx", "to": "tool", "label": "signed POST /threads.get", "title": "Prefetch: Vortex calls the tool before the model", "note": "HMAC-signed, with the user in `X-Vortex-Subject` (chapter 02).", "payload": {"threadId": 881, "maxMessages": 5}},
+    {"from": "tool", "to": "vx", "label": "200 { result } 3.2 KB", "kind": "return", "title": "The thread, validated against result_schema", "payload": {"result": {"threadId": 881, "subject": "Your March invoice", "participants": ["billing@…"], "messages": ["…3 messages…"]}}},
+    {"from": "vx", "to": "hist", "label": "step 0 TOOL_CALL ok", "title": "Step: the prefetch", "note": "Size and timing only. The thread itself is never stored.", "payload": {"idx": 0, "kind": "TOOL_CALL", "name": "mailmole.threads.get", "origin": "PREFETCH", "ok": true, "ms": 48, "bytes": 3210}},
+    {"from": "vx", "to": "hist", "label": "step 1 GUARD ok", "title": "Injection scan of the untrusted `thread`", "note": "`thread` is UNTRUSTED and shown to the model, so it is capped to `max_chars` and scanned. `labels` is TRUSTED and goes into the instructions.", "payload": {"idx": 1, "kind": "GUARD", "name": "thread", "ok": true}},
+    {"from": "vx", "to": "llm", "label": "instructions + data block", "title": "One model call", "note": "No `agent_tools` rows, so there is nothing to offer: a single model call."},
+    {"from": "llm", "to": "vx", "label": "{\"labels\":[\"Finance\"]}", "kind": "return", "title": "The answer"},
+    {"from": "vx", "to": "hist", "label": "steps 2–3 LLM_CALL, VALIDATION", "title": "Steps: the model call and the output check", "payload": [{"idx": 2, "kind": "LLM_CALL", "name": "bedrock", "ok": true, "ms": 820}, {"idx": 3, "kind": "VALIDATION", "name": "output", "ok": true}]},
+    {"from": "vx", "to": "hist", "label": "UPDATE agent_runs", "title": "Finish the run row", "payload": {"status": "SUCCEEDED", "prompt_tokens": 812, "completion_tokens": 14, "latency_ms": 905, "finished_at": "2026-11-20T10:31:07Z"}, "where": "run-sinks.ts:38"},
+    {"from": "vx", "to": "app", "label": "{ runId, status, output }", "kind": "return", "tone": "good", "title": "MailMole gets the labels", "note": "MailMole saves the label on its own thread. **Vortex never writes product data.**", "payload": {"runId": 9182, "status": "SUCCEEDED", "output": {"labels": ["Finance"]}}},
+    {"divider": "if the thread were missing"},
+    {"from": "tool", "to": "vx", "label": "404 NOT_FOUND", "kind": "return", "tone": "bad", "title": "The other ending", "note": "The prefetch step is written with `ok=false code=NOT_FOUND`. `thread` is required, so the run ends `INPUT_UNRESOLVED` with `fail_reason = \"thread: NOT_FOUND\"`, **with no model call and no tokens**. MailMole gets the fallback `{labels: []}`.", "payload": {"error": {"code": "NOT_FOUND", "message": "Thread not found"}}}
+  ]
+}
+</script>
+</div>
+
+<div class="callout"><span class="t">Phase 0’s sketch vs the code today</span>The Phase 0 explanation drew this run with an extra first step, <code>INPUT threadId ok</code>, and ids from <code>client_key</code>. The runtime built in Phase 2 records <code>INPUT</code> steps only when an input can’t be resolved (e.g. <code>DEPENDENCY_NULL</code>), and the run row stores <code>client_id</code>. The flow above follows the current code.</div>
+
+<h3>Who writes and reads what</h3>
+<div class="table-wrap"><table>
+  <tr><th>Table</th><th>Written when</th><th>By whom</th><th>Read during a run?</th><th>Grows with</th></tr>
+  <tr><td><code>tool_providers</code></td><td>onboarding a product</td><td>admin (now also the app’s manifest)</td><td>yes (tool calls)</td><td>products (a few)</td></tr>
+  <tr><td><code>tools</code></td><td>adding a tool</td><td>admin / manifest</td><td>yes</td><td>tools (tens)</td></tr>
+  <tr><td><code>agents</code></td><td>creating or editing an agent</td><td>admin / manifest</td><td>yes, at the start</td><td>agents (tens)</td></tr>
+  <tr><td><code>agent_inputs</code></td><td>creating or editing an agent</td><td>admin / manifest</td><td>yes</td><td>inputs per agent</td></tr>
+  <tr><td><code>agent_tools</code></td><td>creating or editing an agent</td><td>admin / manifest</td><td>yes (loop agents)</td><td>mappings</td></tr>
+  <tr><td><code>agent_revisions</code></td><td><b>every agent save</b></td><td>the save, same transaction</td><td>no (debugging, rollback)</td><td>edits</td></tr>
+  <tr><td><code>agent_runs</code></td><td><b>every run</b></td><td>runtime</td><td>—</td><td>traffic (large)</td></tr>
+  <tr><td><code>agent_run_steps</code></td><td><b>every step of every run</b></td><td>runtime</td><td>—</td><td>traffic × steps (largest)</td></tr>
+</table></div>
+
+<h3>Which phase starts using each table</h3>
+<div class="table-wrap"><table>
+  <tr><th>Phase</th><th>Tables that come alive</th></tr>
+  <tr><td>Phase 1 (tools)</td><td><code>tool_providers</code>, <code>tools</code> get rows and an admin API.</td></tr>
+  <tr><td>Phase 2 (task agents)</td><td><code>agents</code>, <code>agent_inputs</code>, <code>agent_revisions</code>, <code>agent_runs</code>, <code>agent_run_steps</code>. The labeler pilot uses everything except <code>agent_tools</code>.</td></tr>
+  <tr><td>Phase 3 (on-demand tools)</td><td><code>agent_tools</code>, and <code>origin = MODEL</code> steps.</td></tr>
+</table></div>
+
+<h3>What later migrations changed</h3>
+<div class="table-wrap"><table>
+  <tr><th>Migration</th><th>When</th><th>Change</th></tr>
+  <tr><td><code>0001_drop_check_constraints</code></td><td>Phase 1</td><td>The 12 CHECK constraints removed; rules move to validators (no raw SQL).</td></tr>
+  <tr><td><code>0002_expand_clients_keys_secrets</code></td><td>Phase 1.5</td><td>New <code>clients</code>, <code>client_api_keys</code>, <code>secrets</code>; owner foreign keys added; provider <code>kind</code>, <code>secret_ref</code>, <code>config</code>; <code>tools.scope</code>.</td></tr>
+  <tr><td><code>0003_contract_owner_fks</code></td><td>Phase 1.5</td><td>Old <code>client_key</code> and <code>secret_env_var</code> columns dropped, owners NOT NULL (expand → backfill → contract).</td></tr>
+  <tr><td><code>0004_agent_delivery_and_cancelled</code></td><td>S1</td><td><code>agents.delivery</code>; status <code>CANCELLED</code>.</td></tr>
+  <tr><td><code>0005_agent_calls</code></td><td>S2</td><td><code>agent_calls</code>; <code>agent_runs.parent_run_id</code>, <code>depth</code>; step kind <code>AGENT_CALL</code>.</td></tr>
+  <tr><td><code>0006_sessions</code></td><td>S3</td><td><code>sessions</code>, <code>session_turns</code>, <code>session_events</code>; <code>agents.kind</code>, <code>memory</code>.</td></tr>
+  <tr><td><code>0007_artifacts</code></td><td>S4</td><td><code>surface</code> on <code>agent_tools</code> and <code>agent_calls</code>; event type <code>artifact</code>.</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 5</span>What to check after running</h2>
+<p>Your second question was “what to check after running”. This is the checklist from that answer, as a step-through. Each step is a command and what you should see.</p>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Bring Vortex up and check it",
+  "subtitle": "From an empty terminal to a verified service (run from ~/Desktop/vortex)",
+  "intro": "The dev keys are the commented lines in `.env` (gitignored, local only). Shown here as `vx_<prefix>_<secret>` and an admin key placeholder.",
+  "lanes": [
+    {"id": "dev", "label": "You", "sub": "terminal / curl"},
+    {"id": "vx", "label": "Vortex", "sub": ":3200/v1"},
+    {"id": "pg", "label": "Postgres", "sub": "docker :5435"}
+  ],
+  "steps": [
+    {"divider": "database"},
+    {"from": "dev", "to": "pg", "label": "docker compose up -d postgres", "title": "Start the database", "note": "`postgres:16-alpine`, container `vortex-postgres`, host port 5435 (5433 is MailMole's, 5434 ExProf's). `docker ps --filter name=vortex-postgres` should say `Up … (healthy)`."},
+    {"from": "dev", "to": "pg", "label": "npm run db:migrate", "title": "Apply migrations", "note": "drizzle-kit applies `drizzle/0000_init.sql` (today: 0000–0007) and records them in `drizzle.__drizzle_migrations`. Running it again applies nothing. `psql … -c '\\dt'` lists the tables (8 in Phase 0)."},
+    {"divider": "server"},
+    {"from": "dev", "to": "vx", "label": "npm run start:dev", "title": "Start the API", "note": "`validateEnv` runs first. With `DATABASE_URL=` empty it refuses to start and lists every problem:", "payload": "Invalid environment:\n  - DATABASE_URL: DATABASE_URL is required"},
+    {"from": "vx", "to": "vx", "label": "listening on :3200/v1", "title": "Startup log", "note": "Phase 0 printed `Vortex listening on http://localhost:3200/v1 (clients: mailmole, exprof)`. There must be **no** warning like `ADMIN_KEY_HASH is unset`; if you see one, `.env` isn't being loaded."},
+    {"divider": "endpoints"},
+    {"from": "dev", "to": "vx", "label": "GET /v1/health", "title": "Health, no key needed"},
+    {"from": "vx", "to": "pg", "label": "count(tool_providers)", "title": "A real database round trip", "where": "health.service.ts:22"},
+    {"from": "vx", "to": "dev", "label": "200 ok", "kind": "return", "tone": "good", "title": "Healthy", "payload": {"status": "ok", "db": "up", "version": "0.0.1", "uptimeSec": 12}},
+    {"from": "dev", "to": "vx", "label": "GET /v1/whoami (no key)", "title": "A client route without a key"},
+    {"from": "vx", "to": "dev", "label": "401", "kind": "return", "tone": "bad", "title": "Rejected by the client guard", "payload": {"statusCode": 401, "error": "UNAUTHORIZED", "message": "Missing Bearer API key"}},
+    {"from": "dev", "to": "vx", "label": "GET /v1/whoami + client key", "title": "With MailMole's key", "payload": "Authorization: Bearer vx_<prefix>_<secret>"},
+    {"from": "vx", "to": "dev", "label": "{ client: mailmole }", "kind": "return", "tone": "good", "title": "The key says who you are", "note": "Phase 0 returned `{client}`. Since Phase 1.5 the answer also lists the key's `scopes` and `keyPrefix`.", "payload": {"client": "mailmole"}},
+    {"from": "dev", "to": "vx", "label": "GET /v1/admin/whoami + client key", "title": "A client key on an admin route"},
+    {"from": "vx", "to": "dev", "label": "401", "kind": "return", "tone": "bad", "title": "A client key can't act as admin", "payload": {"statusCode": 401, "error": "UNAUTHORIZED", "message": "Admin key required"}},
+    {"from": "dev", "to": "vx", "label": "GET /v1/admin/whoami + admin key", "title": "With the admin key"},
+    {"from": "vx", "to": "dev", "label": "{ role: admin }", "kind": "return", "tone": "good", "title": "Admin confirmed", "payload": {"role": "admin"}},
+    {"from": "dev", "to": "vx", "label": "GET /health (no /v1)", "title": "Outside the prefix"},
+    {"from": "vx", "to": "dev", "label": "404", "kind": "return", "title": "Everything lives under /v1"},
+    {"divider": "failure behaviour"},
+    {"from": "dev", "to": "pg", "label": "docker stop vortex-postgres", "title": "Take the database away", "note": "This was actually tested on your running dev server, for a few seconds."},
+    {"from": "dev", "to": "vx", "label": "GET /v1/health", "title": "Health while the DB is down"},
+    {"from": "vx", "to": "dev", "label": "503 DB_UNAVAILABLE", "kind": "return", "tone": "bad", "title": "503, and the server keeps running", "note": "The pool logs the idle-client error instead of crashing the process.", "payload": {"statusCode": 503, "error": "DB_UNAVAILABLE", "message": "Database unreachable"}},
+    {"from": "dev", "to": "pg", "label": "docker start vortex-postgres", "title": "Bring it back"},
+    {"from": "vx", "to": "dev", "label": "200 again, no restart", "kind": "return", "tone": "good", "title": "Recovered by itself", "note": "The next health check gets a fresh connection from the pool."}
+  ]
+}
+</script>
+</div>
+
+<div class="table-wrap"><table>
+  <tr><th>Also check</th><th>Expected</th></tr>
+  <tr><td><code>npm test</code> · <code>npm run test:e2e</code></td><td>18 + 18 pass (Phase 0 counts; the e2e tests start the real app against Postgres)</td></tr>
+  <tr><td><code>npm run lint</code> · <code>npm run typecheck</code></td><td>Print nothing when clean</td></tr>
+  <tr><td><code>npm run db:studio</code> (optional)</td><td>Browse the tables in the browser</td></tr>
+  <tr><td>Docker path: stop the dev server (both use :3200), <code>docker compose --profile app up -d --build</code></td><td>Container becomes healthy, its log shows <code>migrations applied</code>, health returns 200</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2>Trade-offs and limits</h2>
+<div class="table-wrap"><table>
+  <tr><th>Choice</th><th>Benefit</th><th>Cost</th></tr>
+  <tr><td>JSON Schemas, model settings and limits as <code>jsonb</code></td><td>Flexible; no migration per new setting</td><td>The database can’t check what’s inside, so the save validator must</td></tr>
+  <tr><td>Snapshot revisions</td><td>Simple, complete history per save</td><td>Hard to query “which revisions used tool 10” with SQL</td></tr>
+  <tr><td>No content in runs and steps</td><td>Privacy; no second copy of mail</td><td>Debugging uses <code>dry-run</code>, not old runs</td></tr>
+  <tr><td>Definition read from the database on every run</td><td>Edits take effect immediately</td><td>A few extra queries per run (a cache keyed by <code>revision</code> could come later)</td></tr>
+  <tr><td>Cross-table rules in code (agent and tool must share a client; no input dependency loops)</td><td>—</td><td>Postgres can’t express them as simple checks, so they live in Vortex code with tests</td></tr>
+  <tr><td>Rules as CHECK constraints (Phase 0), then validators (Phase 1)</td><td>Phase 0: impossible to save a bad row. Now: no raw SQL, one place for every rule</td><td>Now: a manual <code>INSERT</code> in a console bypasses the rules</td></tr>
+  <tr><td>sha256 of keys, not bcrypt</td><td>Fast lookup on every request</td><td>Only safe because keys are long random strings, never human-chosen</td></tr>
+</table></div>
+
+<h2>Related concepts</h2>
+<div class="table-wrap"><table>
+  <tr><th>Concept</th><th>How it compares</th></tr>
+  <tr><td>Drizzle vs Prisma</td><td>Prisma has its own schema language and a generated client; Drizzle’s schema is TypeScript and its queries look like SQL. Both generate migrations. MailMole uses Prisma; Vortex chose Drizzle.</td></tr>
+  <tr><td>CHECK constraint vs app validator</td><td>A constraint guards every writer, including a console; a validator only guards writes through the app, but can give friendly, collected errors and check rules across tables.</td></tr>
+  <tr><td>API key vs session/JWT</td><td>A user logs in and gets a session or token; a <em>service</em> holds a long-lived key. Vortex’s callers are services.</td></tr>
+  <tr><td>Snapshot history vs temporal tables</td><td>Temporal (versioned) tables keep every row’s past states and are queryable; a snapshot keeps the whole document per save. Simpler, less queryable.</td></tr>
+  <tr><td>Metadata logs vs tracing payloads</td><td>Tools like request tracing often store payloads. Vortex stores timings and sizes only, on purpose.</td></tr>
+</table></div>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>A tool is needed before the model runs for one agent, and offered to the model for another. Which tables hold that?</summary><div>One <code>tools</code> row. The first agent has an <code>agent_inputs</code> row with <code>source = TOOL</code> pointing at it; the second has an <code>agent_tools</code> row pointing at it. The tool itself knows nothing about either agent.</div></details>
+<details class="check"><summary>Why does <code>tool_providers</code> store a secret’s <em>name</em> rather than the secret?</summary><div>So a database dump, backup or debug query never contains the signing key. The value lives only in Vortex’s environment (Phase 0: <code>secret_env_var</code>), or since Phase 1.5 encrypted in <code>secrets</code> and referenced by <code>secret_ref</code>.</div></details>
+<details class="check"><summary>Someone tries to delete the labeler, which has 10,000 runs. What happens, and why?</summary><div>Postgres refuses: <code>agent_runs.agent_id</code> references <code>agents</code> without cascade. History must never be erased by deleting an agent. You disable it with <code>enabled = false</code>. (Its inputs, tools and revisions would cascade, but the runs block the delete first.)</div></details>
+<details class="check"><summary>MailMole sends <code>POST /v1/runs</code> without the required <code>threadId</code>. Is there a row in <code>agent_runs</code>?</summary><div>No. Caller and default values are checked before the run row is inserted, and a problem there is a 400. The table holds real executions only.</div></details>
+<details class="check"><summary>Why does <code>agent_run_steps</code> record <code>bytes</code> but not the result?</summary><div>The size tells you “the thread was 3.2 KB” or “the response was huge” without keeping mail in Vortex, outside MailMole’s privacy rules. For content while developing, use <code>dry-run</code>, which returns everything and persists nothing.</div></details>
+<details class="check"><summary>Why can’t a browser call Vortex, even with a valid key?</summary><div>CORS is off: browsers block a page from reading cross-origin responses unless the server allows it. Only server-side callers (product backends) can use Vortex, so keys never need to live in a browser.</div></details>
+
+<h2>Decisions</h2>
+<div class="callout decision"><span class="t">You, 2026-11-20</span>The agent system lives <b>outside MailMole</b> as a common service named <b>Vortex</b>. Use <b>NestJS + Drizzle ORM</b> instead of Prisma; everything else as planned.</div>
+<div class="callout decision"><span class="t">Made while building (assistant), 2026-11-20</span>
+<ul>
+  <li>Schema in <b>one file</b> (drizzle-kit and ESM <code>.js</code> imports).</li>
+  <li>ids as plain JS <b>numbers</b> (no BigInt-to-JSON conversion).</li>
+  <li>Tests compile with <b>SWC</b> (decorator metadata for Nest DI); <code>vite-tsconfig-paths</code> removed.</li>
+  <li>Runs and steps hold <b>metadata only</b>; debugging through <code>dry-run</code>.</li>
+  <li>The container <b>migrates itself</b> with <code>drizzle-orm</code>, no dev tools, and runs as a non-root user.</li>
+</ul></div>
+<div class="callout decision"><span class="t">Changed later</span>Phase 1 (your “no raw SQL” request): CHECK constraints dropped, rules in validators. Phase 1.5: clients and keys moved into the database with scopes; <code>client_key</code> columns replaced by foreign keys; <code>secret_env_var</code> → <code>secret_ref</code>.</div>
+
+<h2>Where to read more</h2>
+<ul>
+  <li><a href="../../plans/agent-runtime-v1.md">plans/agent-runtime-v1.md</a> § 8 (database design, original sketch), § 9 (repo layout), § 10 Phase 0</li>
+  <li><a href="../database.md">docs/database.md</a>: every table today, the rules and who enforces them, deletion behaviour, expand → backfill → contract</li>
+  <li><a href="../../src/modules/database/schema.ts">src/modules/database/schema.ts</a> · <a href="../../drizzle/0000_init.sql">drizzle/0000_init.sql</a> · <a href="../../drizzle/0001_drop_check_constraints.sql">0001_drop_check_constraints.sql</a></li>
+  <li><a href="../architecture.md">docs/architecture.md</a> · <a href="../../src/common/auth/key-hash.ts">src/common/auth/key-hash.ts</a> · <a href="../../src/common/config/env.schema.ts">env.schema.ts</a></li>
+  <li>Next: <a href="02-phase1-tools.html">Chapter 02, Phase 1: tools</a> fills <code>tool_providers</code> and <code>tools</code>.</li>
+</ul>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

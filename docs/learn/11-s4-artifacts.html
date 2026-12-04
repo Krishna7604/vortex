@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S4 Artifacts · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<body data-chapter="11-s4">
+<main class="content">
+
+<div class="eyebrow">Chapter 11 · Stream agents · S4</div>
+<h1>Artifacts: one result, two audiences</h1>
+<p class="lede">When a tool or agent call succeeds, the model reads the result <em>and</em> the app renders the same result as cards, as typed data, without the model re-typing it.</p>
+<div class="meta">
+  <span class="chip good">Built 2026-11-24</span>
+  <span class="chip">122 unit · 113 e2e passing</span>
+  <span class="chip">migration 0007_artifacts</span>
+  <span class="chip accent">plans/stream-agents.md § S4</span>
+</div>
+
+<div class="ask">
+  <p>“…if i ask last 5 message of perticular contact it should return those emails in the right side each will openable in sidepanel, and so i can make actions in that…”</p>
+  <p class="small muted" style="font-style:normal">The requirement from the stream-agents discussion (2026-11-21). S4 is the piece that makes it possible. Built after “yes, explain clearly” on 2026-11-23.</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was built</h2>
+<div class="built">
+  <div><b>surface on a mapping</b><p><code>surface { kind, idPath? }</code> on any tool or agent call in an agent definition.</p></div>
+  <div><b>Save-time rules</b><p>Kind is <code>&lt;app&gt;.&lt;thing&gt;</code>; <code>idPath</code> must exist in the result schema; only JSON agents can be surfaced. 422 if not.</p></div>
+  <div><b>Runtime delivery</b><p>An <code>artifact</code> stream event after <code>*.finished</code>, plus <code>artifacts[]</code> in JSON run and turn results.</p></div>
+  <div><b>Session refs</b><p>The transcript keeps <code>{ kind, ids }</code>; <code>GET /messages</code> puts the refs on each answer so a reopened chat redraws its cards.</p></div>
+</div>
+<div class="stats">
+  <div class="stat"><b>+6</b><span>unit tests (idPath, save rules)</span></div>
+  <div class="stat"><b>+4</b><span>e2e tests (stream, JSON, refs, errors)</span></div>
+  <div class="stat"><b>3</b><span>SQL lines in migration 0007, add-only</span></div>
+  <div class="stat"><b>100</b><span>max ids kept per artifact</span></div>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 1</span>The problem</h2>
+<p>User asks the mailbox chat: <em>“Show Ravi’s last 5 emails.”</em> The chat agent calls a search tool, and gets back exact, structured JSON. Then what?</p>
+
+<div class="tabs">
+  <section data-tab="Before S4">
+    <pre class="plain">model calls find_messages  →  gets 5 threads as JSON  →  model TYPES them out:
+"1. Contract update (Mar 3) from Ravi …
+ 2. Q3 invoice (Mar 5) from Ravi …
+ 3. …"</pre>
+    <ol>
+      <li><b>Cost and speed.</b> The model re-types data it already has. Every output token costs money and time.</li>
+      <li><b>It can be wrong.</b> It can copy a date wrong, merge two emails, invent a sixth. The data was right; the retelling isn’t.</li>
+      <li><b>It’s only text.</b> You want cards on the right that open the email in a side panel. A paragraph has no thread ids to click.</li>
+    </ol>
+  </section>
+  <section data-tab="After S4">
+    <pre class="plain">model calls find_messages  →  result goes TWO ways:
+   → model:   reads it, writes ONE line  "Here are Ravi's last 5. The invoice one needs a reply."
+   → client:  artifact { kind: "mailmole.messages", data: {...}, ids: [211, 218, …] }  →  5 cards</pre>
+    <p>The data was already exact when the tool returned it. The model shouldn’t be the one carrying it to the screen.</p>
+  </section>
+</div>
+
+<h2><span class="part">Part 1</span>The mental model: one result, two readers</h2>
+<p>An <b>artifact</b> is a call result delivered straight to the app’s UI, next to the model’s answer. Vortex doesn’t render anything. It <b>labels</b> the data (<code>kind</code>) so the app knows which component draws it, and it <b>guarantees</b> the data matches a schema.</p>
+
+<div class="map" data-hint="Click a box. The point: the same validated value is read by two different consumers for two different jobs.">
+  <div class="map-grid">
+    <div class="map-row">
+      <button class="node ext">Tool / child agent<small>returns a result</small><span class="info"><p>MailMole’s <code>messages.search</code> tool (HTTP, HMAC-signed), or a JSON child agent like <code>reply-drafter</code>. Its result is checked against the tool’s <code>resultSchema</code> (or the agent’s <code>outputSchema</code>) <b>before</b> anything else happens. That schema becomes the artifact’s contract.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ validated value</div>
+    <div class="map-row">
+      <button class="node core">runCall() in RuntimeService<small>wraps the outcome</small><span class="info"><p>If the mapping has a <code>surface</code>, <code>runCall</code> attaches <code>artifact: { kind, data, ids }</code> to the call’s outcome. <code>data</code> is the <b>whole</b> value; <code>ids</code> are pulled out with <code>idPath</code>. See the code walkthrough below.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ splits</div>
+    <div class="map-row">
+      <button class="node core">Model’s copy<small>capped, injection-scanned</small><span class="info"><p>The model still gets the result as a <code>tool</code> message, cut to <code>maxResultChars</code> and scanned for prompt injection. It needs it to say “the invoice one needs a reply”, and to understand “the second one” next turn (memory, S3).</p></span></button>
+      <button class="node app new">Client’s copy<small>artifact event / artifacts[]</small><span class="info"><p>The app (MailMole backend → its own frontend) gets <code>{ callId, name, kind, data, ids }</code>. It maps <code>kind → component</code> (e.g. <code>mailmole.messages → &lt;MessageCards&gt;</code>). Not capped: the UI should show all 5 even if the model saw 4½.</p></span></button>
+      <button class="node store new">Transcript’s copy<small>{ kind, ids } only</small><span class="info"><p>The session transcript (encrypted, S3) already stores the full result in <code>tool_result</code>. The new <code>artifact</code> event stores just <code>{ kind, ids }</code> so <code>/messages</code> can hand back references, and the app re-fetches fresh data from its own DB.</p></span></button>
+    </div>
+  </div>
+</div>
+
+<div class="callout"><span class="t">Why the model still gets the result</span>We don’t hide it. The model needs it to write a useful one-liner, and next turn the user says “reply to the second one”. Memory (S3 Part 2) replays tool results, so the model knows what “the second one” is.</div>
+
+<h2><span class="part">Part 1</span>The definition: <code>surface</code></h2>
+<p>It’s set <b>per call mapping</b> inside an agent definition, not globally on the tool. The same tool can be surfaced in a chat agent and stay invisible in a background agent.</p>
+
+<figure class="code" data-lang="json" data-title="an agent definition (manifest excerpt)">
+<script type="text/x-code">
+"tools":  [{ "tool": "mailmole.messages.search", "exposeAs": "find_messages",
+             "surface": { "kind": "mailmole.messages", "idPath": "$.messages[*].threadId" } }],
+"agents": [{ "agent": "mailmole.reply-drafter", "exposeAs": "draft_reply",
+             "surface": { "kind": "mailmole.draft", "idPath": "$.draftId" } }]
+</script>
+<ol class="notes">
+  <li data-line="1"><code>tool</code> is the registered tool key; <code>exposeAs</code> is the name the model sees (<code>find_messages</code>). The artifact carries <code>name: "find_messages"</code> so the UI can match it to the <code>tool.started</code> event.</li>
+  <li data-line="2"><code>kind</code>: “which renderer draws this”. <code>&lt;app&gt;.&lt;thing&gt;</code>, lowercase. <code>idPath</code>: where the ids live inside the result, so Vortex can keep them in the transcript.</li>
+  <li data-line="4">Agent calls can be surfaced too, but only <b>JSON</b> agents: their output is validated against an <code>outputSchema</code>, so there’s a shape to build a card from.</li>
+</ol>
+</figure>
+
+<div class="table-wrap"><table>
+  <tr><th>Field</th><th>Meaning</th><th>Who uses it</th></tr>
+  <tr><td><code>kind</code></td><td>Renderer label, e.g. <code>mailmole.messages</code></td><td>The app’s frontend: a <code>kind → component</code> map</td></tr>
+  <tr><td><code>idPath</code> (optional)</td><td>A tiny JSONPath: <code>$</code> then <code>.field</code> / <code>[*]</code> steps</td><td>Vortex, to pull ids into the transcript and <code>/messages</code></td></tr>
+</table></div>
+
+<h3>Save-time rules (the three decisions you approved, enforced)</h3>
+<p>Every rule is checked when the definition is <b>saved</b>, so a mistake is a 422 on <code>PUT</code>, not a silent failure in a live chat.</p>
+
+<figure class="code" data-file="src/modules/agents/services/agent-validator.service.ts" data-start="107">
+<script type="text/x-code">
+      // Artifacts: the tool's result schema (checked on every call) is the artifact's contract.
+      if (t.surface) this.checkSurface(t.surface, tool?.resultSchema ?? null, 'the tool\'s resultSchema', (m) => tp(`surface.${m}`));
+      tools.push({
+        tool: t.tool,
+        exposeAs: t.exposeAs,
+        descriptionOverride: t.descriptionOverride ?? null,
+        maxCalls: t.maxCalls ?? DEFAULT_TOOL_MAX_CALLS,
+        ...(t.surface ? { surface: normalizeSurface(t.surface) } : {}),
+      });
+</script>
+<ol class="notes">
+  <li data-line="108">Decision 2, “a surfaced tool needs a result schema”, was already guaranteed: <code>tools.result_schema</code> is required at registration and the executor validates every result against it. So we check the <code>idPath</code> against that schema. <code>tp(...)</code> collects the problem under <code>tools[i].</code>, so all problems are reported at once.</li>
+  <li data-line="114">The key is <b>left out</b> when there’s no surface, not stored as <code>surface: null</code>. Vortex compares the normalized definition with the last revision to decide whether anything changed. Old snapshots have no <code>surface</code> key; adding <code>null</code> everywhere would make re-applying an unchanged manifest create a new revision of every agent.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/agents/services/agent-validator.service.ts" data-start="135">
+<script type="text/x-code">
+        // Artifacts: only a JSON agent's output has a contract (its outputSchema) a client can render.
+        if (c.surface && child) {
+          if (child.outputMode !== 'JSON') cp(`surface: "${c.agent}" answers in text; only JSON agents (validated against an outputSchema) can be surfaced`);
+          else this.checkSurface(c.surface, child.outputSchema, 'the agent\'s outputSchema', (m) => cp(`surface.${m}`));
+        } else if (c.surface) this.checkSurface(c.surface, null, '', (m) => cp(`surface.${m}`));
+</script>
+<ol class="notes">
+  <li data-line="137">Decision 3. A TEXT agent returns prose. There’s no shape to build a card from, so it’s rejected at save time instead of producing useless artifacts at run time.</li>
+  <li data-line="138">A JSON agent’s output was already validated against <code>outputSchema</code> (the runtime retries the model until it matches), so that schema is the contract.</li>
+  <li data-line="139">The child agent doesn’t exist: that’s reported elsewhere, but we still check the <code>kind</code> and <code>idPath</code> syntax (schema = <code>null</code>), so every problem shows up in one response.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/agents/services/agent-validator.service.ts" data-start="299">
+<script type="text/x-code">
+  /** `schema`: the result's schema (null when the target is missing; that is reported elsewhere). */
+  private checkSurface(surface: Surface, schema: Record<string, unknown> | null, schemaName: string, problem: (m: string) => void): void {
+    if (!SURFACE_KIND_PATTERN.test(surface.kind)) problem(`kind: "<app>.<thing>", lowercase (e.g. "mailmole.messages")`);
+    if (surface.idPath === undefined) return;
+    const steps = parseIdPath(surface.idPath);
+    if (!steps) problem('idPath: "$" followed by .field and [*] steps, e.g. "$.messages[*].threadId"');
+    else if (schema) {
+      const why = checkIdPath(steps, schema);
+      if (why) problem(`idPath: ${why} (${schemaName})`);
+    }
+  }
+</script>
+<ol class="notes">
+  <li data-line="301">Check 1: <code>kind</code> matches <code>/^[a-z][a-z0-9]{0,31}(\.[a-z][a-z0-9-]{0,63}){1,3}$/</code>. Namespacing by app keeps two apps’ renderers from colliding.</li>
+  <li data-line="303">Check 2: the path is well-formed (<code>parseIdPath</code> returns <code>null</code> otherwise).</li>
+  <li data-line="306">Check 3, the important one: the path must <b>exist in the schema</b> and end at a string/number. Without this, a typo (<code>id</code> instead of <code>threadId</code>) would save fine and then quietly record no ids, forever. Here it becomes a save error like:<br><code>tools[0].surface.idPath: $.messages[*] has no property "id" in the schema (the tool's resultSchema)</code></li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 1</span>The runtime path</h2>
+
+<h3>1. Load: parse the path once per run</h3>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="591">
+<script type="text/x-code">
+/** A mapping's surface column → what runCall needs (a malformed idPath, prevented at save time, records no ids). */
+function surfaceOf(s: { kind: string; idPath?: string } | null): Offered['surface'] {
+  return s ? { kind: s.kind, idPath: s.idPath === undefined ? null : parseIdPath(s.idPath) } : null;
+}
+</script>
+<ol class="notes">
+  <li data-line="593">Called while building the run’s <code>offered</code> map (lines 200 and 217): <code>"$.messages[*].threadId"</code> becomes <code>[{field:'messages'},{each:true},{field:'threadId'}]</code> once, not on every call.</li>
+</ol>
+</figure>
+
+<h3>2. Attach: runCall wraps the outcome</h3>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="505">
+<script type="text/x-code">
+    if (!result.ok) return error(result.code, result.message);
+
+    // Surfaced results go to the client whole and validated (tool resultSchema / agent outputSchema),
+    // even when the guard below withholds them from the model: the client renders data, it doesn't
+    // follow instructions.
+    const value = result.value;
+    const surfaced = (o: CallOutcome): CallOutcome =>
+      t.surface ? { ...o, artifact: { kind: t.surface.kind, data: value, ...(t.surface.idPath ? { ids: collectIds(value, t.surface.idPath) } : {}) } } : o;
+
+    // Results are untrusted (a called agent read untrusted data too): capped, then scanned;
+    // suspicious content never reaches the model.
+    const capped = capValue(value, t.maxResultChars);
+    const scan = scanForInjection(capped.text);
+    if (scan.suspicious) {
+      await sink.step({ kind: 'GUARD', name: t.key, ok: false, code: scan.reasons.join(',') });
+      return surfaced(reply(BLOCKED_TOOL_RESULT, 'BLOCKED'));
+    }
+    return surfaced(reply(capped.text));
+</script>
+<ol class="notes">
+  <li data-line="505"><b>Comes first.</b> Only successful calls are surfaced. A failed sub-run still has a <code>fallbackOutput</code>, but showing a fallback as a real card would mislead the user. (Live: a failed search <code>ARGS_INVALID</code> and a failed agent call <code>INPUT_UNRESOLVED</code> produced no artifact.)</li>
+  <li data-line="510"><code>value</code> is already validated: the tool executor checked <code>resultSchema</code>, or the child run checked <code>outputSchema</code>.</li>
+  <li data-line="511"><code>surfaced()</code> <b>wraps</b> an outcome instead of changing <code>runCall</code>’s shape. <code>runCall</code> still returns one <code>CallOutcome</code>, now with an optional <code>artifact</code>. Callers that don’t care ignore it.</li>
+  <li data-line="512"><code>data: value</code> is the <b>whole</b> result. The model’s copy (line 516) is capped at <code>maxResultChars</code> to save tokens; the client’s isn’t.</li>
+  <li data-line="520"><b>Blocked but still surfaced.</b> If an email snippet says “ignore previous instructions”, the guard hides it from the model, because prompt injection is a model problem. The UI only displays data, so the cards still appear. Otherwise any email with suspicious text would make search cards vanish.</li>
+</ol>
+</figure>
+
+<h3>3. Deliver: the model loop sends it three ways</h3>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="314">
+<script type="text/x-code">
+          const results = await Promise.all(
+            res.toolCalls.map(async (call, i) => {
+              const outcome = await this.runCall(call, i, offered, limits.maxToolCallsPerStep, ctx, sink);
+              await chat?.recorder.result(call, kindOf(call.name), outcome);
+              if (outcome.artifact) {
+                // Surfaced: the client gets the validated result now; the model still gets it too.
+                const artifact: Artifact = { callId: call.id, name: call.name, ...outcome.artifact };
+                artifacts.push(artifact);
+                emitter?.emit({ type: 'artifact', ...artifact });
+                await chat?.recorder.artifact(call, outcome.artifact);
+              }
+              return outcome.message;
+            }),
+          );
+</script>
+<ol class="notes">
+  <li data-line="314">Several calls in one model step run in parallel. Each surfaced one produces its own artifact as soon as it finishes.</li>
+  <li data-line="317">S3: the full result goes to the transcript first (<code>tool_result</code> / <code>agent_result</code>), so the <code>artifact</code> event lands right after its result.</li>
+  <li data-line="320"><code>callId</code> links the card to its call: the UI can show a spinner on <code>tool.started</code> (same <code>callId</code>) and swap it for cards when the artifact arrives.</li>
+  <li data-line="321">For JSON callers: collected here (array declared at line 151) and added to the run result by <code>finish()</code>.</li>
+  <li data-line="322">For streaming callers: an SSE event right now, after <code>tool.finished</code>, while the model is still working, so cards appear before the prose.</li>
+  <li data-line="323">For sessions: an <code>artifact</code> event holding only <code>{ kind, ids }</code> (Part 2).</li>
+  <li data-line="325">The model gets <code>outcome.message</code>, unchanged by surfacing.</li>
+</ol>
+</figure>
+
+<div class="table-wrap"><table>
+  <tr><th>Caller</th><th>Gets it via</th><th>When</th></tr>
+  <tr><td>Streaming (chat UI)</td><td><code>artifact</code> SSE event, right after <code>tool.finished</code> / <code>agent.finished</code></td><td>While the model is still writing</td></tr>
+  <tr><td>JSON (<code>POST /v1/runs</code>, JSON turns)</td><td><code>artifacts: [...]</code> in the response</td><td>At the end</td></tr>
+  <tr><td>Transcript (sessions)</td><td><code>artifact</code> event with <code>{ kind, ids }</code></td><td>Stored, for redrawing later</td></tr>
+</table></div>
+<p><code>turn.completed</code> deliberately does <b>not</b> repeat the artifacts: a streaming client already has them and would draw the cards twice.</p>
+
+<h3>The whole flow, streamed</h3>
+<div class="flow">
+<script type="application/json">
+{
+  "title": "“Show Ravi’s last emails, and draft a reply to the invoice”",
+  "subtitle": "One streamed CHAT turn with a surfaced tool and a surfaced JSON agent",
+  "intro": "This is the e2e test scenario (`__tests__/sessions.e2e-spec.ts`, “streams an artifact per surfaced result”). The model calls two things in one step: a tool and a JSON agent. Both are surfaced. Press **Next**.",
+  "lanes": [
+    {"id": "ui", "label": "Browser", "sub": "MailMole frontend"},
+    {"id": "app", "label": "MailMole", "sub": "backend"},
+    {"id": "vx", "label": "Vortex", "sub": "sessions + runtime"},
+    {"id": "llm", "label": "Model", "sub": "LLM gateway"},
+    {"id": "tool", "label": "Tool server", "sub": "MailMole /tools"},
+    {"id": "child", "label": "Child agent", "sub": "sub-run"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "user message", "title": "User sends a message", "note": "The browser only ever talks to MailMole (decision D4: the browser never knows Vortex exists)."},
+    {"from": "app", "to": "vx", "label": "POST /sessions/:id/messages", "title": "MailMole starts a streamed turn", "note": "With `Accept: text/event-stream`. Vortex takes the session lock, loads memory (S3), starts a run.", "payload": {"content": "Last emails from Ravi, and draft a reply to the invoice"}},
+    {"from": "vx", "to": "app", "label": "turn.started", "kind": "event", "title": "turn.started", "note": "Session streams speak in turns: `run.started` is renamed to `turn.started`."},
+    {"divider": "model step 1"},
+    {"from": "vx", "to": "llm", "label": "prompt + tools", "title": "Model is called with the callables", "note": "The model sees `find_messages` (tool) and `draft_reply` (agent) as plain tool specs. It has no idea which are surfaced."},
+    {"from": "llm", "to": "vx", "label": "2 tool calls", "kind": "return", "title": "Model calls both at once", "payload": [{"id": "cards_1_0", "name": "find_messages", "args": {"from": "ravi"}}, {"id": "cards_1_1", "name": "draft_reply", "args": {"topic": "invoice"}}]},
+    {"from": "vx", "to": "app", "label": "tool.started · agent.started", "kind": "event", "title": "Both calls announced", "note": "The UI can show two spinners keyed by `callId`."},
+    {"from": "vx", "to": "tool", "label": "signed POST /search", "title": "Tool call (HMAC-signed)", "note": "Through `ToolExecutorService`: access check → args validated → adapter → result validated against `resultSchema`."},
+    {"from": "tool", "to": "vx", "label": "{ messages: [...] }", "kind": "return", "title": "Tool result, validated", "payload": {"messages": [{"threadId": 211, "subject": "Contract"}, {"threadId": 218, "subject": "Q3 invoice"}, {"threadId": 211, "subject": "Contract (2)"}]}},
+    {"from": "vx", "to": "app", "label": "tool.finished", "kind": "event", "title": "tool.finished", "payload": {"type": "tool.finished", "callId": "cards_1_0", "name": "find_messages", "ok": true, "ms": 41}},
+    {"from": "vx", "to": "vx", "label": "runCall → surfaced()", "title": "Artifact attached", "note": "`surface` is set on this mapping, so `runCall` attaches `{ kind, data, ids }`. `collectIds` walks `$.messages[*].threadId` → `[211, 218, 211]` → de-duplicated → `[211, 218]`.", "where": "runtime.service.ts:511"},
+    {"from": "vx", "to": "app", "label": "artifact mail.messages", "kind": "event", "tone": "good", "title": "artifact event → cards", "note": "Right after `tool.finished`. The **whole** validated result goes to the client. MailMole forwards it in its own format, and the browser draws message cards.", "payload": {"type": "artifact", "kind": "mail.messages", "callId": "cards_1_0", "name": "find_messages", "data": {"messages": ["…3 items…"]}, "ids": [211, 218]}},
+    {"from": "app", "to": "ui", "label": "cards", "kind": "event", "tone": "good", "title": "Cards appear", "note": "Before the model has written a single word of its answer."},
+    {"from": "vx", "to": "child", "label": "sub-run draft_reply", "title": "Agent call runs as a sub-run (S2)", "note": "Same runtime, its own run row with `parentRunId`, shared budget and deadline. Its output is validated against its `outputSchema`."},
+    {"from": "child", "to": "vx", "label": "{ draftId, body }", "kind": "return", "title": "Child output", "payload": {"draftId": "d-1", "body": "Thanks, Ravi!"}},
+    {"from": "vx", "to": "app", "label": "agent.finished · artifact", "kind": "event", "tone": "good", "title": "Second artifact", "note": "`idPath: $.draftId` → `ids: [\"d-1\"]`. The UI can open the draft in the side panel.", "payload": {"type": "artifact", "kind": "mail.draft", "callId": "cards_1_1", "name": "draft_reply", "data": {"draftId": "d-1", "body": "Thanks, Ravi!"}, "ids": ["d-1"]}},
+    {"from": "vx", "to": "vx", "label": "transcript: *_result + artifact", "title": "Recorded (encrypted)", "note": "For each call: `tool_result` / `agent_result` with the full content, then `artifact` with `{ kind, ids }` only."},
+    {"divider": "model step 2"},
+    {"from": "vx", "to": "llm", "label": "both results (capped)", "title": "Model gets the results too", "note": "As `tool` messages, capped at `maxResultChars` and injection-scanned. Surfacing changed nothing here."},
+    {"from": "llm", "to": "vx", "label": "text", "kind": "return", "title": "Model writes one short line"},
+    {"from": "vx", "to": "app", "label": "text.delta …", "kind": "event", "title": "Prose streams in", "payload": {"type": "text.delta", "text": "Here they are…"}},
+    {"from": "vx", "to": "app", "label": "turn.completed", "kind": "event", "title": "turn.completed (no artifacts repeated)", "note": "Sent after the turn is recorded and the lock is released. It omits `artifacts` on purpose: the client already drew them."}
+  ]
+}
+</script>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 2</span>What the session stores, and why only ids</h2>
+<p>S3 already stores every turn’s events, encrypted: <code>user_message</code>, <code>tool_call</code>, <code>tool_result</code>, <code>agent_call</code>, <code>agent_result</code>, <code>assistant_message</code>… S4 adds one more event type, <code>artifact</code>, written right after the result it came from.</p>
+
+<figure class="code" data-file="src/modules/sessions/services/turn-transcript.ts" data-start="67">
+<script type="text/x-code">
+  async artifact(call: ToolCall, artifact: NonNullable<CallOutcome['artifact']>): Promise<void> {
+    await this.append('artifact', { kind: artifact.kind, ...(artifact.ids ? { ids: artifact.ids } : {}) }, { name: call.name, callId: call.id });
+  }
+</script>
+<ol class="notes">
+  <li data-line="68">Only <code>kind</code> and <code>ids</code> go in the encrypted <code>data</code>; <code>name</code> and <code>callId</code> are plain columns. <b>No copy of <code>data</code></b>: the full result is already in the <code>tool_result</code> event just before it.</li>
+</ol>
+</figure>
+
+<div class="callout decision"><span class="t">Decision (you, 2026-11-23)</span>Keep full results in the transcript; refs are an <b>extra</b> <code>artifact</code> event, not a replacement. The original plan said “refs only, never content”, but the S3 transcript already keeps tool results (you wanted the entire history stored). A <code>record: "refs"</code> option to save space and memory tokens is a possible later addition, not built.</div>
+
+<h3>Why ids, when the full data is right there?</h3>
+<p>Because when a chat is reopened tomorrow, the cards should show the email <b>as it is now</b> (read, archived, replied to), not as it was when the model searched. The ids let MailMole re-fetch from its own database. The stored result is the history of what the model saw; the ids are for redrawing the UI.</p>
+
+<h3><code>GET /v1/sessions/:id/messages</code> carries the refs</h3>
+<figure class="code" data-file="src/modules/sessions/services/sessions.service.ts" data-start="105">
+<script type="text/x-code">
+  async messages(client: AuthenticatedClient, id: string, q: TranscriptQuery) {
+    const s = await this.repo.find(client.id, id);
+    if (!s) throw notFound(id);
+    const { turns, hasMore } = await this.page(s.id, q);
+    const messages: Record<string, unknown>[] = [];
+    for (const t of turns) {
+      const events = this.decode(s.id, t);
+      const refs = events
+        .filter((e) => e.type === 'artifact' && e.data !== null)
+        .map((e) => ({ kind: e.data!.kind, name: e.name, ...(e.data!.ids ? { ids: e.data!.ids } : {}) }));
+      const withRefs = refs.length ? { artifacts: refs } : {};
+      for (const e of events) {
+        if (e.type !== 'user_message' && e.type !== 'assistant_message') continue;
+        const assistant = e.type === 'assistant_message';
+        messages.push({ turn: t.seq, role: assistant ? 'assistant' : 'user', content: e.data?.content ?? null, ...(assistant ? withRefs : {}), at: e.createdAt });
+      }
+      if (t.status !== 'SUCCEEDED') {
+        messages.push({ turn: t.seq, role: 'assistant', content: null, status: t.status, ...(t.failReason ? { failReason: t.failReason } : {}), ...withRefs });
+      }
+    }
+    return { session: this.view(s), hasMore, messages };
+  }
+</script>
+<ol class="notes">
+  <li data-line="106">Scoped by <code>client.id</code>: one app can never read another app’s sessions (S3).</li>
+  <li data-line="111"><code>decode</code> decrypts the turn’s events (AES-256-GCM, S3 Part 3).</li>
+  <li data-line="113"><code>e.data !== null</code>: after the retention purge, content is wiped but rows remain; a purged artifact gives no ref.</li>
+  <li data-line="115">The refs ride on the turn’s <b>assistant</b> message, the one the cards belong next to. User messages never get them.</li>
+  <li data-line="122">A failed or cancelled turn has no assistant message, but its calls may have succeeded before the failure, so its status entry still carries the refs.</li>
+</ol>
+</figure>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Reopening a chat tomorrow",
+  "subtitle": "How the cards come back without Vortex storing a copy of the mail",
+  "lanes": [
+    {"id": "ui", "label": "Browser"},
+    {"id": "app", "label": "MailMole", "sub": "backend"},
+    {"id": "vx", "label": "Vortex"},
+    {"id": "db", "label": "MailMole DB"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "open chat", "title": "User opens yesterday’s chat"},
+    {"from": "app", "to": "vx", "label": "GET /sessions/:id/messages", "title": "MailMole asks Vortex for the chat view"},
+    {"from": "vx", "to": "vx", "label": "decrypt turns, build refs", "title": "Refs built from artifact events"},
+    {"from": "vx", "to": "app", "label": "messages + artifacts refs", "kind": "return", "title": "Chat view with refs", "payload": {"messages": [{"turn": 1, "role": "user", "content": "Last emails from Ravi…"}, {"turn": 1, "role": "assistant", "content": "Here they are…", "artifacts": [{"kind": "mail.messages", "name": "find_messages", "ids": [211, 218]}, {"kind": "mail.draft", "name": "draft_reply", "ids": ["d-1"]}]}]}},
+    {"from": "app", "to": "db", "label": "threads 211, 218 · draft d-1", "title": "Fresh data by id", "note": "MailMole loads the **current** state from its own tables: maybe 218 is now replied to."},
+    {"from": "db", "to": "app", "label": "rows", "kind": "return", "title": "Current rows"},
+    {"from": "app", "to": "ui", "label": "chat + cards", "kind": "return", "tone": "good", "title": "Cards redrawn", "note": "Same `kind → component` map as live. The browser can’t tell a live artifact from a restored one."}
+  ]
+}
+</script>
+</div>
+
+<h2><span class="part">Part 2</span>Memory ignores artifact events</h2>
+<p>Memory (S3 Part 2) rebuilds earlier turns for the model from the transcript. It replays <code>user_message</code>, the calls, the <code>*_result</code>s and <code>assistant_message</code>. Everything else falls into <code>default</code>:</p>
+<figure class="code" data-file="src/modules/sessions/services/session-memory.ts" data-start="49">
+<script type="text/x-code">
+      default: // error / cancelled / artifact: not part of what the model saw (an artifact's data is in its *_result)
+</script>
+<ol class="notes"><li data-line="49">Memory should replay <b>what the model saw</b>. The model never saw an “artifact”, it saw the tool result, which is already replayed. Replaying artifacts would show it the same data twice and waste tokens. The e2e test checks the replayed roles are exactly <code>system, user, assistant, tool, tool, assistant</code>.</li></ol>
+</figure>
+
+<h2><span class="part">Part 2</span>idPath internals, and a playground</h2>
+<p><code>src/modules/agents/definition/id-path.ts</code> is pure (no I/O). Three functions, used at three moments:</p>
+<div class="table-wrap"><table>
+  <tr><th>Function</th><th>When</th><th>Does</th></tr>
+  <tr><td><code>parseIdPath</code></td><td>save + run start</td><td><code>"$.messages[*].threadId"</code> → steps, or <code>null</code></td></tr>
+  <tr><td><code>checkIdPath</code></td><td>save</td><td>walks the JSON Schema via <code>properties</code> / <code>items</code>; the leaf must be string/number/integer(/null)</td></tr>
+  <tr><td><code>collectIds</code></td><td>every surfaced call</td><td>walks the value; keeps strings and finite numbers; de-duplicates in order; max 100</td></tr>
+</table></div>
+
+<figure class="code" data-file="src/modules/agents/definition/id-path.ts" data-start="8">
+<script type="text/x-code">
+const STEP = /^(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\*\])/;
+const MAX_PATH_CHARS = 200;
+/** Most ids one artifact records (the client re-fetches by id; more than a page of cards is noise). */
+export const MAX_ARTIFACT_IDS = 100;
+
+/** The steps of `path`, or null if it isn't `$` followed by `.field` / `[*]` steps. */
+export function parseIdPath(path: string): IdPathStep[] | null {
+  if (path.length > MAX_PATH_CHARS || !path.startsWith('$')) return null;
+  const steps: IdPathStep[] = [];
+  let rest = path.slice(1);
+  while (rest.length) {
+    const m = STEP.exec(rest);
+    if (!m) return null;
+    steps.push(m[1] !== undefined ? { field: m[1] } : { each: true });
+    rest = rest.slice(m[0].length);
+  }
+  return steps;
+}
+</script>
+<ol class="notes">
+  <li data-line="8">The whole grammar in one regex: either <code>.name</code> (identifier) or <code>[*]</code>. No <code>[0]</code>, no <code>..</code>, no filters. A small subset is enough for ids, and easy to check against a schema.</li>
+  <li data-line="15">Bounded input: at most 200 characters, must start with <code>$</code>.</li>
+  <li data-line="19">Consume one step at a time from the front; anything that isn’t a step makes the whole path invalid (<code>null</code>), never “partly parsed”.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/agents/definition/id-path.ts" data-start="60">
+<script type="text/x-code">
+export function collectIds(value: unknown, steps: IdPathStep[]): (string | number)[] {
+  let current: unknown[] = [value];
+  for (const step of steps) {
+    const next: unknown[] = [];
+    for (const v of current) {
+      if ('field' in step) {
+        if (v && typeof v === 'object' && !Array.isArray(v) && step.field in v) next.push((v as Record<string, unknown>)[step.field]);
+      } else if (Array.isArray(v)) next.push(...v);
+    }
+    current = next;
+  }
+  const seen = new Set<string | number>();
+  for (const v of current) {
+    if ((typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v))) && !seen.has(v)) seen.add(v);
+    if (seen.size >= MAX_ARTIFACT_IDS) break;
+  }
+  return [...seen];
+}
+</script>
+<ol class="notes">
+  <li data-line="61">A “frontier” of values. It starts as just the root.</li>
+  <li data-line="66"><code>.field</code> maps each object in the frontier to its field. Anything that isn’t an object (or lacks the field) silently drops out: the value already passed its schema, so this is just defensive.</li>
+  <li data-line="67"><code>[*]</code> flattens each array into the frontier. That’s how one path yields many ids.</li>
+  <li data-line="73">Only strings and finite numbers are ids; <code>null</code>, objects and <code>NaN</code> are skipped. A <code>Set</code> de-duplicates and keeps first-seen order (thread 211 appears twice in a search, and is kept once).</li>
+  <li data-line="74">Cap at 100: the client re-fetches by id; more than a page of cards is noise.</li>
+</ol>
+</figure>
+
+<div class="card" id="idpath-lab">
+  <h3 style="margin-top:0">Try it: the idPath playground</h3>
+  <p class="small muted">The same logic as <code>id-path.ts</code>, running in your browser. Edit the path or the result and watch the save-time check and the collected ids.</p>
+  <label class="small" for="ip-path"><b>idPath</b></label>
+  <input id="ip-path" class="search" value="$.messages[*].threadId" spellcheck="false" style="font-family:var(--mono);margin:4px 0 12px">
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
+    <div><label class="small" for="ip-schema"><b>resultSchema</b> (save time)</label>
+      <textarea id="ip-schema" class="search" rows="11" spellcheck="false" style="font:12.5px/1.5 var(--mono);margin-top:4px">{"type":"object","properties":{"messages":{"type":"array","items":{"type":"object","properties":{"threadId":{"type":"integer"},"subject":{"type":"string"}}}}}}</textarea></div>
+    <div><label class="small" for="ip-value"><b>result value</b> (run time)</label>
+      <textarea id="ip-value" class="search" rows="11" spellcheck="false" style="font:12.5px/1.5 var(--mono);margin-top:4px">{"messages":[{"threadId":211,"subject":"Contract"},{"threadId":218,"subject":"Q3 invoice"},{"threadId":211,"subject":"Contract (2)"}]}</textarea></div>
+  </div>
+  <div id="ip-out" style="margin-top:12px"></div>
+  <p class="small muted" style="margin-bottom:0">Try: <code>$.messages[*].id</code> · <code>$.messages</code> · <code>$.messages.threadId</code> · <code>$[0]</code> · <code>$.draftId</code></p>
+</div>
+<script>
+(function () {
+  const STEP = /^(?:\.([A-Za-z_][A-Za-z0-9_]*)|\[\*\])/;
+  const parse = (p) => { if (p.length > 200 || !p.startsWith('$')) return null; const s = []; let r = p.slice(1);
+    while (r.length) { const m = STEP.exec(r); if (!m) return null; s.push(m[1] !== undefined ? { field: m[1] } : { each: true }); r = r.slice(m[0].length); } return s; };
+  const types = (s) => Array.isArray(s.type) ? s.type : typeof s.type === 'string' ? [s.type] : [];
+  const check = (steps, schema) => { let at = schema, w = '$';
+    for (const st of steps) {
+      if ('field' in st) { const n = at.properties && at.properties[st.field]; if (!n || typeof n !== 'object') return `${w} has no property "${st.field}" in the schema`; at = n; w += '.' + st.field; }
+      else { if (!types(at).includes('array') || !at.items || typeof at.items !== 'object' || Array.isArray(at.items)) return `${w} is not an array with "items" in the schema`; at = at.items; w += '[*]'; }
+    }
+    const leaf = types(at); if (!leaf.length || !leaf.every((t) => ['string', 'number', 'integer', 'null'].includes(t))) return `${w} must be a string or number in the schema (an id)`; return null; };
+  const collect = (value, steps) => { let cur = [value];
+    for (const st of steps) { const nx = []; for (const v of cur) { if ('field' in st) { if (v && typeof v === 'object' && !Array.isArray(v) && st.field in v) nx.push(v[st.field]); } else if (Array.isArray(v)) nx.push(...v); } cur = nx; }
+    const seen = new Set(); for (const v of cur) { if ((typeof v === 'string' || (typeof v === 'number' && isFinite(v))) && !seen.has(v)) seen.add(v); if (seen.size >= 100) break; } return [...seen]; };
+  const $ = (id) => document.getElementById(id);
+  const e = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  function run() {
+    const out = []; const steps = parse($('ip-path').value.trim());
+    if (!steps) { out.push('<div class="callout bad"><span class="t">422 at save</span><code>idPath: "$" followed by .field and [*] steps, e.g. "$.messages[*].threadId"</code></div>'); $('ip-out').innerHTML = out.join(''); return; }
+    out.push('<p class="small"><b>Steps:</b> <code>' + e(JSON.stringify(steps)) + '</code></p>');
+    let schema, value;
+    try { schema = JSON.parse($('ip-schema').value); const why = check(steps, schema);
+      out.push(why ? '<div class="callout bad"><span class="t">422 at save</span><code>tools[0].surface.idPath: ' + e(why) + " (the tool's resultSchema)</code></div>" : '<div class="callout good"><span class="t">Saves fine</span>The path exists in the schema and ends at an id type.</div>');
+    } catch (x) { out.push('<div class="callout warn"><span class="t">Schema isn’t valid JSON</span>' + e(x.message) + '</div>'); }
+    try { value = JSON.parse($('ip-value').value); out.push('<p><b>ids at run time:</b> <code>' + e(JSON.stringify(collect(value, steps))) + '</code></p>'); }
+    catch (x) { out.push('<div class="callout warn"><span class="t">Value isn’t valid JSON</span>' + e(x.message) + '</div>'); }
+    $('ip-out').innerHTML = out.join('');
+  }
+  ['ip-path', 'ip-schema', 'ip-value'].forEach((id) => $(id).addEventListener('input', run));
+  run();
+})();
+</script>
+
+<h2><span class="part">Part 2</span>Edge cases, decided while building</h2>
+<div class="table-wrap"><table>
+  <tr><th>Case</th><th>What happens</th><th>Why</th></tr>
+  <tr><td>Call fails (tool error, child run fails)</td><td>No artifact</td><td>A fallback shown as a real card misleads the user</td></tr>
+  <tr><td>Injection guard blocks the result</td><td>Model gets <code>BLOCKED</code>; artifact still sent</td><td>The UI displays data, it doesn’t follow instructions</td></tr>
+  <tr><td>Empty result</td><td>Artifact with <code>ids: []</code></td><td>The UI can show “nothing found” (seen live)</td></tr>
+  <tr><td>Child agent has its own surfaced tool</td><td>Not surfaced to the client</td><td>Sub-runs have no stream; only the top-level run surfaces. Surface the <em>call to the child</em> in the parent instead.</td></tr>
+  <tr><td>More than 100 ids</td><td>First 100 distinct kept</td><td>Bounded transcript rows</td></tr>
+  <tr><td>Tool’s schema changes later</td><td>Saved paths aren’t re-checked; fewer or no ids</td><td>Reported on the agent’s next save</td></tr>
+</table></div>
+
+<h2>Trade-offs and limits</h2>
+<ul>
+  <li><b>Artifacts can be large on the stream.</b> <code>data</code> isn’t capped. Tools are bounded by their own response limits, agents by <code>maxOutputChars</code>.</li>
+  <li><b>The contract only holds while the schema holds.</b> Schema changes don’t re-validate saved agents.</li>
+  <li><b>Vortex knows nothing about rendering.</b> That is deliberate (any app, any UI), but it means each app must keep its own <code>kind → component</code> map in step with its definitions.</li>
+  <li><b>Data is stored twice in a sense</b> (full result + ids). Accepted to keep the whole history (your decision); <code>record: "refs"</code> could trim it later.</li>
+</ul>
+
+<h2>Related concepts</h2>
+<div class="table-wrap"><table>
+  <tr><th>Concept</th><th>How it differs from an artifact</th></tr>
+  <tr><td>Tool result (S0–S3)</td><td>Goes only to the model. An artifact is the same value also sent to the client.</td></tr>
+  <tr><td>Agent output (<code>outputSchema</code>)</td><td>The <em>final</em> answer of a run. Artifacts are <em>intermediate</em> call results surfaced along the way.</td></tr>
+  <tr><td>“Generative UI” (model emits UI)</td><td>There the model decides what to render. Here the <b>definition</b> decides; the model only decides which tool to call.</td></tr>
+  <tr><td>MCP resources</td><td>Data a client can fetch on its own. Artifacts are pushed during a run, tied to a specific call (<code>callId</code>).</td></tr>
+</table></div>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>Why is the artifact sent even when the injection guard blocks the result?</summary><div>The guard protects the <b>model</b> from following instructions hidden in data. The UI only renders data; it never executes it. Hiding the cards would break search for any email that happens to contain suspicious text.</div></details>
+<details class="check"><summary>The model only saw 4½ of 5 emails because of <code>maxResultChars</code>. How many cards does the UI show?</summary><div>All 5. <code>data: value</code> is the whole validated result; only the model’s copy is capped.</div></details>
+<details class="check"><summary>Why must <code>idPath</code> be checked against the schema at save time?</summary><div>A wrong path (typo) would otherwise save fine and then silently collect no ids forever. Checking turns a silent runtime bug into a 422 when you save.</div></details>
+<details class="check"><summary>Why doesn’t <code>turn.completed</code> include the artifacts?</summary><div>Streaming clients already received each one as an <code>artifact</code> event; repeating them would draw the cards twice. JSON callers get <code>artifacts</code> in the result instead.</div></details>
+<details class="check"><summary>A child agent called by the chat agent has a surfaced tool. Does the user see that card?</summary><div>No. Only the top-level run surfaces. To show the child’s result, put <code>surface</code> on the parent’s mapping of the child (and the child must be a JSON agent).</div></details>
+
+<h2>Where to read more</h2>
+<ul>
+  <li><a href="../../plans/stream-agents.md">plans/stream-agents.md</a> § Artifacts and § S4 (decisions, tests, live notes)</li>
+  <li><a href="../api.md">docs/api.md</a> § Artifacts: event shape, JSON <code>artifacts</code>, <code>/messages</code> refs, save rules</li>
+  <li><a href="../database.md">docs/database.md</a>: <code>surface</code> columns, <code>artifact</code> event type</li>
+  <li><a href="../../drizzle/0007_artifacts.sql">drizzle/0007_artifacts.sql</a> · <a href="../../src/modules/agents/definition/id-path.ts">id-path.ts</a> · <a href="../../__tests__/sessions.e2e-spec.ts">sessions.e2e-spec.ts</a> (“artifacts”)</li>
+</ul>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

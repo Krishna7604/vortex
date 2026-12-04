@@ -1,0 +1,1339 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S2 Agent calls · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<body data-chapter="09-s2">
+<main class="content">
+
+<div class="eyebrow">Chapter 09 · Stream agents · S2</div>
+<h1>Agents call agents, like tools</h1>
+<p class="lede">An agent can now hand work to another agent. The calling model sees the child as one more tool: its description, a generated “Takes / Returns” line, and its USER inputs as arguments. Vortex runs the child as a full, separate <b>sub-run</b> and gives its checked answer back as the call result.</p>
+<div class="meta">
+  <span class="chip good">Built 2026-11-21</span>
+  <span class="chip">105 unit · 94 e2e passing (11 new e2e)</span>
+  <span class="chip">migration 0005_agent_calls</span>
+  <span class="chip accent">plans/stream-agents.md § S2</span>
+</div>
+
+<div class="ask">
+  <p>“ok build next after the what you have built need to be explained clearly”</p>
+  <p class="small muted" style="font-style:normal">Your request on 2026-11-21, after S1 (streaming). What S2 had to deliver comes from the stream-agents goal, as recorded in the plan that day: stream agents “can <b>call other agents</b> (like tool calls), spawn several task agents for specific work, analyze what they return, and answer”, and “every agent says what it can do”.</p>
+  <p>“just a questions, as of now we havent used any langgraph this usecase tell that it looks like langgraph architecture what you will say”</p>
+  <p class="small muted" style="font-style:normal">Your side question after Part 1, answered in <a href="#langgraph">the LangGraph aside</a>. Then: “with Part 2 of the S2 explanation (cycles, depth, shared budget, deadline, cancellation)” and “ok start with part 3”.</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was built</h2>
+<div class="built">
+  <div><b>Description = capability contract</b><p>Every agent’s <code>description</code> is now required (20–1000 chars). Vortex appends a generated <code>Takes: … Returns: …</code> line. Readable as <code>asCallable</code> on <code>GET /v1/registry/agents/:key</code>.</p></div>
+  <div><b><code>agents[]</code> + <code>agent_calls</code></b><p>A new definition field next to <code>tools</code>. Save rules: child exists, same owner, enabled, not itself, <code>exposeAs</code> unique across tools <em>and</em> agents, no cycles, chains ≤ 3 calls (counting callers above).</p></div>
+  <div><b>Sub-runs</b><p><code>runAgentCall</code> runs the child through the same <code>execute()</code>, with the parent’s subject, remaining deadline, cancel signal and a token budget chained to the parent’s. New columns <code>parent_run_id</code>, <code>depth</code>.</p></div>
+  <div><b>Recording + events</b><p><code>AGENT_CALL</code> steps, a nested run tree in <code>GET /v1/runs/:id</code>, stream events <code>agent.*</code> / <code>tool.*</code>, and <code>text.reset</code> when a streamed round ends in calls.</p></div>
+</div>
+<div class="stats">
+  <div class="stat"><b>3</b><span>max calls in a chain (<code>MAX_AGENT_CALL_DEPTH</code>)</span></div>
+  <div class="stat"><b>16k</b><span>chars of a child’s answer the parent model sees</span></div>
+  <div class="stat"><b>3 / 10</b><span>default / max <code>maxCalls</code> per mapping, per run</span></div>
+  <div class="stat"><b>+11</b><span>e2e tests for agent calls (unit tests for the graph check too)</span></div>
+</div>
+
+<div class="callout good"><span class="t">Live, on real mail (Bedrock Nova Micro)</span>“What is thread 218 about? Summarize it and suggest how I could reply.” The model called <code>summarize_thread</code> and <code>suggest_replies</code> <b>at the same time</b>. Sub-runs 452 and 453 finished in 0.7 s and 1.1 s; the combined answer finished streaming at 3.5 s. For the restricted thread 151, the child’s own thread fetch was refused by MailMole (<code>INPUT_UNRESOLVED</code>), and the parent told the user it couldn’t share that thread. The demo agent <code>mailmole.s2-demo</code> is now disabled (agents with run history can’t be deleted).</div>
+
+<div class="callout warn"><span class="t">One plan change while building</span>The plan said TASK agents can’t call agents. But until S3 every agent was TASK, so a child could never call its own child, and the depth-3 rule could never be reached. Now <b>TASK agents may call agents</b>; only the <em>called</em> agent must be TASK (enforced once CHAT existed, in S3). The plan was updated.</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 1</span>The problem</h2>
+<p>Before S2, an agent could only call <b>tools</b>: HTTP endpoints in your app, like <code>threads.search</code>. Tools fetch data; they don’t think. The AI mailbox needs more: for “summarize the Snapchat thread and suggest replies”, the main agent should hand the summary to <code>thread-summarizer</code> and the replies to <code>reply-suggester</code>. Both agents already exist and are already tested.</p>
+
+<div class="tabs">
+  <section data-tab="Without agent calls">
+    <ol>
+      <li><b>Copy their prompts into the main agent.</b> Now there are two versions of each prompt, and they drift apart. Every fix has to be made twice.</li>
+      <li><b>Have MailMole call each agent itself.</b> Then MailMole’s code decides what to call and when. That is exactly the job of the model, and every new combination becomes app code.</li>
+    </ol>
+  </section>
+  <section data-tab="With agent calls">
+    <pre class="plain">parent model: "call summarize_thread({threadId: 218})"
+        │
+        ▼
+Vortex: is "summarize_thread" a tool or an agent?   → an agent
+        │
+        ▼
+run mailmole.thread-summarizer as its OWN run, linked to the parent   ← a "sub-run"
+        │   (its own inputs, its own thread fetch, its own guards, its own checks)
+        ▼
+result back to the parent model: "- … (3–6 bullet lines) …"
+        │
+        ▼
+parent model continues and writes the final answer</pre>
+    <p>One prompt per job, tested once, reused by any agent that needs it. The model decides when to delegate.</p>
+  </section>
+</div>
+
+<h2><span class="part">Part 1</span>The mental model</h2>
+<div class="callout"><span class="t">One sentence</span>An agent call is a tool call whose “endpoint” is another Vortex agent.</div>
+<p>The parent model gets one list of things it can call. Some are tools, some are agents, and <b>it can’t tell the difference</b>. When it picks an agent, Vortex runs that agent as a complete, separate run and hands back its validated answer as the call result.</p>
+<p>A <b>sub-run</b> is a normal run with two extra fields: <code>parentRunId</code> (which run called it) and <code>depth</code> (how many calls deep it is: 0 = called by an app).</p>
+
+<div class="map" data-hint="Click a box. The point: the child is a whole run, not a function inside the parent.">
+  <div class="map-grid">
+    <div class="map-label">Caller</div>
+    <div class="map-row">
+      <button class="node app">MailMole backend<small>POST /v1/runs</small><span class="info"><p>Runs the parent agent with its <code>run</code>-scoped key and a <code>subject</code> (the end user). It never names the children: the model chooses them.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ one request</div>
+    <div class="map-label">Vortex</div>
+    <div class="map-row">
+      <button class="node core">Parent run (depth 0)<small>model loop</small><span class="info"><p>Builds the menu (tools + agents → <code>toolSpecs</code>), calls the model, and for each call the model makes, runs <code>runCall</code>. Tool → HTTP via the ToolExecutor. Agent → <code>runAgentCall</code>.</p></span></button>
+      <button class="node core new">runAgentCall<small>the bridge</small><span class="info"><p>Calls <code>this.execute()</code> again (recursion) with the model’s arguments as the child’s inputs and <code>parent: { runId, depth, deadline, budget }</code>. Turns the child’s outcome into a call result: its output on SUCCEEDED, an error otherwise.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ execute(child) · same subject, signal, deadline, budget</div>
+    <div class="map-row">
+      <button class="node core new">Sub-run 452 (depth 1)<small>thread-summarizer</small><span class="info"><p>The full pipeline: input validation, TOOL prefetch (<code>threads.get</code>, signed, same subject), injection guard, model call, output validation, retry, fallback. Its own <code>agent_runs</code> row with <code>parent_run_id = 451</code>.</p></span></button>
+      <button class="node core new">Sub-run 453 (depth 1)<small>reply-suggester</small><span class="info"><p>Runs at the same time as 452 (<code>Promise.all</code>). A JSON agent: its output is validated against its <code>outputSchema</code> before the parent sees it.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ metadata rows</div>
+    <div class="map-row">
+      <button class="node store new">agent_runs / agent_run_steps<small>the run tree</small><span class="info"><p>Parent and children are rows in the same table, linked by <code>parent_run_id</code>. The parent gets one <code>AGENT_CALL</code> step per call. No content stored (Part 3).</p></span></button>
+    </div>
+  </div>
+</div>
+
+<h2><span class="part">Part 1</span>What the calling model sees</h2>
+<p>A model only knows what you tell it. To use an agent well it needs three things: <b>what the agent does</b>, <b>what to pass it</b>, and <b>what comes back</b>. Vortex builds all three from the child’s definition. This is the real spec for <code>thread-summarizer</code> (from the live <code>asCallable</code> field):</p>
+<pre class="plain">name:        summarize_thread                    ← the PARENT's chosen name (exposeAs)
+description: Summarize one email thread (its latest 15 messages) in 3-6 bullet lines with message citations.
+             Takes: threadId: integer. Returns: text.        ← generated, never hand-written
+parameters:  { type: object, properties: { threadId: { type: integer, minimum: 1 } },
+               required: [threadId], additionalProperties: false }</pre>
+
+<figure class="code" data-file="src/modules/agents/definition/capability.ts" data-start="22">
+<script type="text/x-code">
+/** Only USER inputs are supplied by a caller; everything else the child resolves itself. */
+const callerInputs = (inputs: CallableInput[]) => inputs.filter((i) => i.source === 'USER');
+
+/** JSON Schema of the call's arguments: one property per USER input of the child. */
+export function agentCallParameters(agent: Pick<CallableAgent, 'inputs'>): Schema {
+  const inputs = callerInputs(agent.inputs);
+  return {
+    type: 'object',
+    properties: Object.fromEntries(inputs.map((i) => [i.name, i.description ? { ...i.schema, description: i.description } : i.schema])),
+    required: inputs.filter((i) => i.required).map((i) => i.name),
+    additionalProperties: false,
+  };
+}
+
+/** e.g. 'Takes: threadId: integer, tone?: one of "formal" | "casual". Returns: text.' */
+export function capabilityLine(agent: CallableAgent): string {
+  const inputs = callerInputs(agent.inputs);
+  const takes = inputs.length ? inputs.map((i) => `${i.name}${i.required ? '' : '?'}: ${describeShape(i.schema)}`).join(', ') : 'nothing';
+  const returns = agent.outputMode === 'TEXT' || !agent.outputSchema ? 'text' : `JSON ${describeShape(agent.outputSchema)}`;
+  return `Takes: ${takes}. Returns: ${returns}.`;
+}
+
+/** The description the calling model reads: the contract (or the mapping's override) + the shape line. */
+export function agentCallDescription(agent: CallableAgent, override: string | null = null): string {
+  return `${override ?? agent.description}\n${capabilityLine(agent)}`;
+}
+</script>
+<ol class="notes">
+  <li data-line="23">The key rule: only <b>USER</b> inputs are the caller’s business. DEFAULT, SYSTEM and TOOL inputs the child resolves itself. The summarizer fetches the thread through its own TOOL input, so the parent never passes thread content (and can’t smuggle in fake content).</li>
+  <li data-line="30">One property per USER input, with the input’s own JSON Schema (so <code>minimum: 1</code> carries over). The input’s <code>description</code>, if any, is merged in: the model reads it as an argument hint.</li>
+  <li data-line="31">Required arguments = the child’s required USER inputs.</li>
+  <li data-line="32"><code>additionalProperties: false</code>: the model can’t invent extra arguments. If it does, the child’s input validation rejects them (<code>INPUT_UNKNOWN</code>) and the model gets <code>ARGS_INVALID</code>.</li>
+  <li data-line="39">“Takes” is computed from the same schemas, with <code>?</code> for optional ones, e.g. <code>tone?: one of "formal" | "casual"</code>. It can never disagree with the real schema.</li>
+  <li data-line="40">“Returns” comes from the output: <code>text</code> for TEXT agents, or the JSON shape, e.g. for <code>reply-suggester</code>: <code>Returns: JSON { options: string[] (max 3) }</code>.</li>
+  <li data-line="46">The final description: the mapping’s <code>descriptionOverride</code> if set (e.g. “use only when asked for replies”), otherwise the child’s own description, then the generated line. Same function feeds the runtime and <code>asCallable</code>, so “what an editor shows” is “what the model sees”.</li>
+</ol>
+</figure>
+
+<div class="callout"><span class="t">Why the description became required</span>A tool always had a description, because the model needs it to decide when to call. Once any agent can be called, the agent’s description plays the same role: it’s the agent’s <b>contract with every caller</b>. So it is required and checked at save time (20–1000 characters), and you approved this as plan point S11 (“every agent says what it can do”).</div>
+
+<h3>How you configure it</h3>
+<figure class="code" data-lang="json" data-title="agent definition (excerpt): the new agents field next to tools">
+<script type="text/x-code">
+"tools":  [{ "tool": "mailmole.threads.search", "exposeAs": "search_mail", "maxCalls": 2 }],
+"agents": [
+  { "agent": "mailmole.thread-summarizer", "exposeAs": "summarize_thread", "maxCalls": 2 },
+  { "agent": "mailmole.reply-suggester",   "exposeAs": "suggest_replies",  "maxCalls": 1 }
+]
+</script>
+<ol class="notes">
+  <li data-line="1">Tools, as before. The model will see <code>search_mail</code>, <code>summarize_thread</code> and <code>suggest_replies</code> in <b>one</b> list.</li>
+  <li data-line="3"><code>agent</code> is the child’s key; <code>exposeAs</code> is the name the model calls. It must be unique across tools <b>and</b> agents, because the model sees one list.</li>
+  <li data-line="4"><code>maxCalls</code>: how many times this parent may call it per run (default 3, max 10). Agent calls cost LLM tokens, so this is tighter than you might set for a cheap tool.</li>
+</ol>
+</figure>
+
+<div class="table-wrap"><table>
+  <tr><th>Field</th><th>Meaning</th></tr>
+  <tr><td><code>agent</code></td><td>The child agent’s key</td></tr>
+  <tr><td><code>exposeAs</code></td><td>The name the model uses (<code>^[a-z][a-z0-9_]{0,63}$</code>), unique across tools and agents</td></tr>
+  <tr><td><code>descriptionOverride</code></td><td>Optional; replaces the child’s description <em>for this parent only</em></td></tr>
+  <tr><td><code>maxCalls</code></td><td>Per run, default 3, max 10</td></tr>
+  <tr><td><code>surface</code></td><td>Added later in S4 (artifacts): send the child’s JSON result to the app’s UI too. See <a href="11-s4-artifacts.html">chapter 11</a>.</td></tr>
+</table></div>
+
+<h2><span class="part">Part 1</span>One call through the code</h2>
+<p>Everything is in <code>src/modules/runtime/services/runtime.service.ts</code>. Five steps: build the menu, the model asks, shared checks then the split, run the child, turn the outcome into a result.</p>
+
+<h3>Step A: build the menu</h3>
+<p>Before the first model call, the runtime goes through <code>agent.calls</code>. That list comes from the <code>agent_calls</code> table, loaded in the same Drizzle query as the agent, with each child and its inputs (<code>calls: { with: { child: { with: { inputs: true } } } }</code>).</p>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="203">
+<script type="text/x-code">
+      for (const c of agent.calls) {
+        // Depth is enforced at save time too; this guards definitions changed under a running tree.
+        const usable = c.child.enabled && c.child.kind === 'TASK' && this.access.canUseOwnedBy(caller.id, c.child.ownerClientId) && depth < MAX_AGENT_CALL_DEPTH;
+        if (!usable) {
+          await sink.step({ kind: 'AGENT_CALL', name: c.child.key, origin: 'MODEL', ok: false, code: 'AGENT_UNAVAILABLE' });
+          continue;
+        }
+        // The model sees the child's description (its capability contract) + Takes/Returns, like a tool.
+        const callable = {
+          description: c.child.description,
+          inputs: c.child.inputs.map((i) => ({ name: i.name, source: i.source, schema: i.schema as Record<string, unknown>, required: i.required, description: i.description })),
+          outputMode: c.child.outputMode,
+          outputSchema: c.child.outputSchema as Record<string, unknown> | null,
+        };
+        offered.set(c.exposeAs, { kind: 'agent', key: c.child.key, maxCalls: c.maxCalls, maxResultChars: AGENT_RESULT_MAX_CHARS, used: 0, surface: surfaceOf(c.surface) });
+        toolSpecs.push({ name: c.exposeAs, description: agentCallDescription(callable, c.descriptionOverride), parameters: agentCallParameters(callable) });
+      }
+</script>
+<ol class="notes">
+  <li data-line="205"><b>Checked again on every run</b>, because a definition can change after it was saved: the child may have been disabled, or moved owner. <code>depth &lt; MAX_AGENT_CALL_DEPTH</code> is the runtime backstop for depth (Part 2). <code>c.child.kind === 'TASK'</code> was added in S3, when CHAT agents appeared.</li>
+  <li data-line="207">A child that isn’t usable is recorded as an <code>AGENT_CALL(AGENT_UNAVAILABLE)</code> step and <b>never offered</b>: the model doesn’t see it at all (e2e: “a disabled child is not offered to the model”).</li>
+  <li data-line="211">The child’s definition, shaped as a <code>CallableAgent</code> for <code>capability.ts</code>. Everything here came from the one query above: no extra lookups per run.</li>
+  <li data-line="217"><code>offered</code> maps the <b>name the model uses</b> to <b>what it really is</b>. <code>kind: 'agent'</code> is the only thing that later tells Vortex this isn’t a tool. <code>maxResultChars</code> is fixed at 16,000 for agents. (<code>surface</code> came in S4.)</li>
+  <li data-line="218"><code>toolSpecs</code> is what goes to the LLM: the <b>same array</b> tools are pushed into (line 201). That’s why the model can’t tell them apart.</li>
+</ol>
+</figure>
+
+<h3>Step B: the model asks, calls run in parallel</h3>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="308">
+<script type="text/x-code">
+          if (steps++ >= limits.maxSteps) return await finish('FAILED', agent.fallbackOutput, 'max_steps');
+          messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls });
+          const ctx: CallContext = { caller, subject: req.subject, context: req.context, runId, depth, deadline, budget, usage, signal, emitter };
+          // CHAT: the transcript gets every call first, then each result as it arrives.
+          const kindOf = (name: string) => offered.get(name)?.kind ?? 'tool';
+          await chat?.recorder.calls(res.toolCalls.map((call) => ({ call, kind: kindOf(call.name), target: offered.get(call.name)?.key ?? null })));
+          const results = await Promise.all(
+            res.toolCalls.map(async (call, i) => {
+              const outcome = await this.runCall(call, i, offered, limits.maxToolCallsPerStep, ctx, sink);
+              await chat?.recorder.result(call, kindOf(call.name), outcome);
+              if (outcome.artifact) {
+                // Surfaced: the client gets the validated result now; the model still gets it too.
+                const artifact: Artifact = { callId: call.id, name: call.name, ...outcome.artifact };
+                artifacts.push(artifact);
+                emitter?.emit({ type: 'artifact', ...artifact });
+                await chat?.recorder.artifact(call, outcome.artifact);
+              }
+              return outcome.message;
+            }),
+          );
+          messages.push(...results);
+          if (budget.exceeded()) return await finish('FAILED', agent.fallbackOutput, 'token_budget');
+          continue;
+</script>
+<ol class="notes">
+  <li data-line="308"><code>maxSteps</code> counts rounds that end in calls. A parent that keeps calling ends <code>FAILED max_steps</code>.</li>
+  <li data-line="310">The <code>CallContext</code>: everything a call needs from the running run. For agent calls the important fields are <code>runId</code>, <code>depth</code>, <code>deadline</code>, <code>budget</code> and <code>signal</code>: they become the child’s <code>parent</code>.</li>
+  <li data-line="313">S3 (later): in a chat turn, the transcript records every call before running them. Not part of S2.</li>
+  <li data-line="314"><code>Promise.all</code> over every call from one model turn: they run <b>at the same time</b>. That’s why the summarizer and the reply suggester overlapped in the live test. <code>maxToolCallsPerStep</code> (default 3) counts tools and agents together.</li>
+  <li data-line="316">One function answers every call, tool or agent: <code>runCall</code>. In S2 it returned the tool message directly; S3/S4 wrapped it in a <code>CallOutcome</code> (message + status + <code>subRun</code> + <code>artifact</code>).</li>
+  <li data-line="318">S4 (later): artifacts. Not part of S2.</li>
+  <li data-line="329">After a round of agent calls, check the budget again: the children’s tokens are already counted in the parent’s budget (Part 2).</li>
+</ol>
+</figure>
+
+<h3>Step C: shared checks, then the split</h3>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="479">
+<script type="text/x-code">
+    if (index >= maxPerStep) return error('TOO_MANY_CALLS', `At most ${maxPerStep} calls per step; call it again in your next step if still needed.`);
+    const t = offered.get(call.name);
+    if (!t) return error('UNKNOWN_TOOL', `No tool "${call.name}". Available: ${[...offered.keys()].join(', ')}.`);
+    if (t.used >= t.maxCalls) return error('CALL_LIMIT', `"${call.name}" was already called ${t.maxCalls} times in this run.`);
+    if (typeof call.arguments !== 'object' || call.arguments === null || Array.isArray(call.arguments)) {
+      return error('ARGS_INVALID', 'Arguments must be a JSON object.');
+    }
+    t.used++;
+
+    let result: CallResult;
+    if (t.kind === 'tool') {
+      ctx.emitter?.emit({ type: 'tool.started', callId: call.id, name: call.name });
+      const res = await this.executor.call(t.key, call.arguments, {
+        clientId: ctx.caller.id,
+        clientKey: ctx.caller.key,
+        subject: ctx.subject,
+        runId: ctx.runId ?? undefined,
+        deadline: ctx.deadline,
+        signal: ctx.signal,
+      });
+      await sink.step({ kind: 'TOOL_CALL', name: t.key, origin: 'MODEL', ok: res.ok, code: res.ok ? undefined : res.code, ms: res.ms, bytes: res.ok ? res.bytes : undefined });
+      ctx.emitter?.emit({ type: 'tool.finished', callId: call.id, name: call.name, ok: res.ok, ...(res.ok ? {} : { code: res.code }), ms: res.ms });
+      result = res.ok ? { ok: true, value: res.result } : { ok: false, code: res.code, message: res.message };
+    } else {
+      ({ subRun, ...result } = await this.runAgentCall(call, t.key, ctx, sink));
+    }
+    if (!result.ok) return error(result.code, result.message);
+</script>
+<ol class="notes">
+  <li data-line="479">Checks that apply to everything. Each problem becomes an <b>error message to the model</b>, not a failed run, so it can correct itself next round.</li>
+  <li data-line="481">The model invented a name. It gets the list of real ones.</li>
+  <li data-line="482">Per-mapping <code>maxCalls</code>: the 3rd call to a <code>maxCalls: 2</code> agent is refused here, with no sub-run.</li>
+  <li data-line="486">Counted only once the call passes the checks.</li>
+  <li data-line="489">The split. <code>t.kind</code> is the field set in Step A.</li>
+  <li data-line="503">Agents go to <code>runAgentCall</code>. The destructuring keeps the child’s <code>subRun</code> details (added in S3 so the session transcript can record the child’s answer) apart from the plain result.</li>
+  <li data-line="505">Failures become <code>{ error: { code, message } }</code> for the model. On success (lines 510–522) the child’s output is <b>still treated as untrusted</b>: capped at <code>maxResultChars</code> (16k for agents) and scanned for prompt injection, exactly like a tool result. The child read untrusted email; its answer could carry an attack forward.</li>
+</ol>
+</figure>
+
+<h3>Step D: run the child (the key function)</h3>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="530">
+<script type="text/x-code">
+  private async runAgentCall(call: ToolCall, agentKey: string, ctx: CallContext, sink: RunSink): Promise<CallResult & { subRun?: CallOutcome['subRun'] }> {
+    const started = Date.now();
+    ctx.emitter?.emit({ type: 'agent.started', callId: call.id, name: call.name, agent: agentKey });
+    let child: RunResult;
+    try {
+      child = await this.execute(
+        ctx.caller,
+        { agent: agentKey, subject: ctx.subject, inputs: call.arguments as Record<string, unknown>, context: ctx.context },
+        sink.child(agentKey),
+        { signal: ctx.signal, parent: { runId: ctx.runId, depth: ctx.depth, deadline: ctx.deadline, budget: ctx.budget } },
+      );
+    } catch (e) {
+      // Refused before the child started (no sub-run): its inputs didn't validate, or it's gone/disabled.
+      const code = e instanceof BadRequestException ? 'ARGS_INVALID' : 'AGENT_UNAVAILABLE';
+      const message = e instanceof HttpException ? httpMessage(e) : 'The agent could not be started.';
+      if (!(e instanceof HttpException)) this.logger.error(`agent call ${agentKey}: ${e instanceof Error ? e.message : String(e)}`);
+      const ms = Date.now() - started;
+      await sink.step({ kind: 'AGENT_CALL', name: agentKey, origin: 'MODEL', ok: false, code, ms });
+      ctx.emitter?.emit({ type: 'agent.finished', callId: call.id, name: call.name, agent: agentKey, status: 'FAILED', runId: null, ms });
+      return { ok: false, code, message };
+    }
+    ctx.usage.promptTokens += child.usage.promptTokens;
+    ctx.usage.completionTokens += child.usage.completionTokens;
+    const ok = child.status === 'SUCCEEDED';
+    await sink.step({
+      kind: 'AGENT_CALL',
+      name: agentKey,
+      origin: 'MODEL',
+      ok,
+      code: ok ? undefined : child.status,
+      ms: child.ms,
+      bytes: ok ? Buffer.byteLength(typeof child.output === 'string' ? child.output : JSON.stringify(child.output)) : undefined,
+    });
+    ctx.emitter?.emit({ type: 'agent.finished', callId: call.id, name: call.name, agent: agentKey, status: child.status, runId: child.runId, ms: child.ms });
+    const subRun = { runId: child.runId, status: child.status, output: child.output, ...(child.failReason ? { failReason: child.failReason } : {}), usage: child.usage };
+    if (ok) return { ok: true, value: child.output, subRun };
+    return { ok: false, code: `AGENT_${child.status}`, message: `"${call.name}" did not finish (${child.failReason ?? child.status.toLowerCase()}).`, subRun };
+  }
+</script>
+<ol class="notes">
+  <li data-line="532">Stream event for the caller’s UI (“summarizing…”). <code>callId</code> pairs it with its <code>agent.finished</code>; <code>emitter</code> is undefined for non-streamed runs.</li>
+  <li data-line="535"><b><code>this.execute(...)</code> is the same function that runs any agent.</b> No second runtime. The child gets the full pipeline: input checks, TOOL prefetch, injection guard, output validation, retry, fallback. That’s why the restricted-thread rule still worked: the child’s own <code>threads.get</code> input was refused by MailMole.</li>
+  <li data-line="537"><code>inputs: call.arguments</code>: the model’s arguments become the child’s USER inputs and go through the child’s normal input validation. <code>subject: ctx.subject</code>: the child acts for the <b>same end user</b>; a parent can’t make a child read another user’s mail.</li>
+  <li data-line="538"><code>sink.child(agentKey)</code>: for real runs, a fresh <code>DbRunSink</code>, so the child gets its own run row. For an admin dry-run, a trace nested inside the parent’s (Part 3).</li>
+  <li data-line="539">This is what makes it a <b>sub-run</b>. <code>parent</code> carries the run id (for <code>parent_run_id</code>), depth, the absolute deadline and the budget object; <code>signal</code> is the very same <code>AbortSignal</code> (Part 2). No <code>emitter</code>: a child’s internals are not streamed.</li>
+  <li data-line="543"><code>execute</code> throws <b>before</b> a run starts when the request is bad: 400 (inputs didn’t validate, e.g. <code>"seven"</code> for an integer) → <code>ARGS_INVALID</code>; 404/403 (gone or disabled) → <code>AGENT_UNAVAILABLE</code>.</li>
+  <li data-line="544">The model gets the exact validation text, e.g. <code>inputs.threadId: / must be integer</code>, so it can retry with a correct argument. Unknown errors are logged, never shown.</li>
+  <li data-line="547">Still recorded: an <code>AGENT_CALL</code> step with the code, and <code>agent.finished</code> with <code>runId: null</code> because no child row exists.</li>
+  <li data-line="551">The child’s tokens are added to the parent’s <code>usage</code>. A run’s usage is the <b>total cost of the request</b>, the number MailMole cares about.</li>
+  <li data-line="554">The parent’s view of the call: ok, the child’s status as the code when not ok, duration, size of the output. Sizes, not content.</li>
+  <li data-line="563"><code>runId: child.runId</code> lets a UI or log link straight to the sub-run in the tree.</li>
+  <li data-line="564">S3 (later): the child’s full result, for the session transcript’s <code>agent_result</code> event.</li>
+  <li data-line="565">Only a <code>SUCCEEDED</code> child’s validated output goes back to the model.</li>
+  <li data-line="566">Anything else becomes <code>AGENT_FAILED</code> / <code>AGENT_REFUSED</code> / <code>AGENT_INPUT_UNRESOLVED</code> / <code>AGENT_CANCELLED</code>, <b>never the child’s fallback text</b>.</li>
+</ol>
+</figure>
+
+<h3>Step E: what the model receives</h3>
+<div class="table-wrap"><table>
+  <tr><th>What happened</th><th>The parent model receives</th><th>Sub-run row?</th></tr>
+  <tr><td>Bad arguments: <code>execute</code> throws 400 before the run starts</td><td><code>ARGS_INVALID</code> + the exact problem, so it can retry</td><td>no</td></tr>
+  <tr><td>Child disabled or missing</td><td><code>AGENT_UNAVAILABLE</code></td><td>no</td></tr>
+  <tr><td>Child <code>SUCCEEDED</code></td><td>its <b>validated output</b> (capped 16k, injection-scanned)</td><td>yes</td></tr>
+  <tr><td>Child <code>FAILED</code> / <code>REFUSED</code> / <code>INPUT_UNRESOLVED</code> / <code>CANCELLED</code></td><td>an error like <code>AGENT_INPUT_UNRESOLVED</code>, never the fallback</td><td>yes</td></tr>
+</table></div>
+
+<div class="callout decision"><span class="t">Why the parent never gets the child’s fallback</span>A fallback like “Summary unavailable.” looks like real content, and the model might pass it on as fact. A clear error lets it say “I can’t access that thread” instead, which is exactly what happened with thread 151. (The plan text said “validated output (or its fallback + status)”; the code chose the error, and this was explained to you in Part 1.)</div>
+
+<h3>The whole flow, step by step</h3>
+<div class="flow">
+<script type="application/json">
+{
+  "title": "“What is thread 218 about? Summarize it and suggest how I could reply.”",
+  "subtitle": "The live S2 test: one parent, two child agents called in parallel",
+  "intro": "Run 451 is a temporary streaming agent (`mailmole.s2-demo`) with two agent mappings. Mail content is elided; numbers (run ids, timings, tokens) are from the live run. Press **Next**.",
+  "lanes": [
+    {"id": "app", "label": "Caller", "sub": "MailMole key · SSE"},
+    {"id": "vx", "label": "Parent run 451", "sub": "depth 0"},
+    {"id": "llm", "label": "Model", "sub": "Bedrock Nova Micro"},
+    {"id": "c1", "label": "Sub-run 452", "sub": "thread-summarizer"},
+    {"id": "c2", "label": "Sub-run 453", "sub": "reply-suggester"},
+    {"id": "tools", "label": "MailMole tools", "sub": "threads.get (signed)"}
+  ],
+  "steps": [
+    {"from": "app", "to": "vx", "label": "POST /v1/runs", "title": "The app runs the parent", "note": "With `Accept: text/event-stream`. The app never names the children: the model will choose them. Input name shown is illustrative.", "payload": {"agent": "mailmole.s2-demo", "subject": "user:<id>", "inputs": {"question": "What is thread 218 about? Summarize it and suggest how I could reply."}}},
+    {"from": "vx", "to": "app", "label": "run.started", "kind": "event", "title": "run.started", "payload": {"type": "run.started", "runId": 451, "agent": "mailmole.s2-demo"}},
+    {"from": "vx", "to": "vx", "label": "build the menu", "title": "Step A: offered map + toolSpecs", "note": "Both children are enabled, TASK, same owner, and depth 0 < 3, so both are offered. `offered.get('summarize_thread')` = `{ kind: 'agent', key: 'mailmole.thread-summarizer', maxResultChars: 16000 }`.", "where": "runtime.service.ts:203"},
+    {"divider": "model step 1"},
+    {"from": "vx", "to": "llm", "label": "prompt + 2 tool specs", "title": "What the model actually sees", "note": "Two ordinary function specs. Nothing marks them as agents.", "payload": [{"name": "summarize_thread", "description": "Summarize one email thread (its latest 15 messages) in 3-6 bullet lines with message citations.\nTakes: threadId: integer. Returns: text.", "parameters": {"type": "object", "properties": {"threadId": {"type": "integer", "minimum": 1}}, "required": ["threadId"], "additionalProperties": false}}, {"name": "suggest_replies", "description": "Three short reply options (direct, warm, brief) for the latest message of a thread.\nTakes: threadId: integer. Returns: JSON { options: string[] (max 3) }.", "parameters": {"type": "object", "properties": {"threadId": {"type": "integer", "minimum": 1}}, "required": ["threadId"], "additionalProperties": false}}]},
+    {"from": "llm", "to": "vx", "label": "2 tool calls", "kind": "return", "title": "The model calls both at once", "note": "Its tokens are added to the parent's `TokenBudget` right away.", "payload": [{"id": "call_0", "name": "summarize_thread", "arguments": {"threadId": 218}}, {"id": "call_1", "name": "suggest_replies", "arguments": {"threadId": 218}}]},
+    {"from": "vx", "to": "app", "label": "agent.started ×2", "kind": "event", "title": "Both calls announced (at 1.56 s)", "payload": [{"type": "agent.started", "callId": "call_0", "name": "summarize_thread", "agent": "mailmole.thread-summarizer"}, {"type": "agent.started", "callId": "call_1", "name": "suggest_replies", "agent": "mailmole.reply-suggester"}]},
+    {"divider": "Promise.all: both children at once"},
+    {"from": "vx", "to": "c1", "label": "execute(child, parent)", "title": "runAgentCall → execute()", "note": "The model's arguments become the child's inputs. `parent` carries the run id, depth, the **absolute** deadline and the budget object; `signal` is the same object as the parent's.", "payload": {"request": {"agent": "mailmole.thread-summarizer", "subject": "user:<id>", "inputs": {"threadId": 218}}, "opts": {"signal": "(same AbortSignal)", "parent": {"runId": 451, "depth": 0, "deadline": "parent's deadline (ms timestamp)", "budget": "TokenBudget of run 451"}}}, "where": "runtime.service.ts:535"},
+    {"from": "c1", "to": "c1", "label": "INSERT run 452", "title": "Its own run row", "note": "`sink.start({ ..., parentRunId: 451, depth: 1 })`. Its deadline is `min(now + 30000, parent.deadline)`; its budget is `new TokenBudget(null, parentBudget)`.", "payload": {"id": 452, "parent_run_id": 451, "depth": 1, "status": "RUNNING"}},
+    {"from": "vx", "to": "c2", "label": "execute(child, parent)", "title": "The second child starts at the same time", "payload": {"id": 453, "parent_run_id": 451, "depth": 1, "status": "RUNNING"}},
+    {"from": "c1", "to": "tools", "label": "threads.get {218}", "title": "The child fetches the thread itself", "note": "Its TOOL input, HMAC-signed, for the **same subject**. This is where MailMole's privacy rules apply: for restricted thread 151 this call was refused → child `INPUT_UNRESOLVED`."},
+    {"from": "c2", "to": "tools", "label": "threads.get {218}", "title": "Each child fetches independently"},
+    {"from": "tools", "to": "c1", "label": "thread", "kind": "return", "title": "Thread (content not shown)"},
+    {"from": "tools", "to": "c2", "label": "thread", "kind": "return", "title": "Thread (content not shown)"},
+    {"from": "c1", "to": "c1", "label": "guard · LLM · validate", "title": "The child's own pipeline", "note": "Steps on run 452: `TOOL_CALL:PREFETCH`, `GUARD`, `LLM_CALL`, `VALIDATION`. Its tokens go into its budget **and** the parent's."},
+    {"from": "c1", "to": "vx", "label": "SUCCEEDED (0.7 s)", "kind": "return", "tone": "good", "title": "Child result → call result", "note": "Usage added to the parent's. One `AGENT_CALL` step on run 451. The text is capped at 16k chars and injection-scanned, then becomes the `tool` message for `call_0`.", "payload": {"runId": 452, "status": "SUCCEEDED", "output": "- … (3–6 bullet lines, elided)", "usage": {"promptTokens": 2104}}},
+    {"from": "vx", "to": "app", "label": "agent.finished", "kind": "event", "title": "agent.finished (summarizer)", "payload": {"type": "agent.finished", "callId": "call_0", "name": "summarize_thread", "agent": "mailmole.thread-summarizer", "status": "SUCCEEDED", "runId": 452, "ms": 700}},
+    {"from": "c2", "to": "vx", "label": "SUCCEEDED (1.1 s)", "kind": "return", "tone": "good", "title": "JSON child result", "note": "Validated against its `outputSchema` before the parent sees it; sent to the model as JSON text.", "payload": {"runId": 453, "status": "SUCCEEDED", "output": {"options": ["…", "…", "…"]}, "usage": {"promptTokens": 2158}}},
+    {"from": "vx", "to": "app", "label": "agent.finished", "kind": "event", "title": "agent.finished (suggester)", "payload": {"type": "agent.finished", "callId": "call_1", "name": "suggest_replies", "agent": "mailmole.reply-suggester", "status": "SUCCEEDED", "runId": 453, "ms": 1100}},
+    {"divider": "model step 2"},
+    {"from": "vx", "to": "llm", "label": "both results", "title": "The parent analyses the outputs", "note": "Two `tool` messages, one per call id. Every call gets an answer: LLM APIs require it."},
+    {"from": "llm", "to": "vx", "label": "final text", "kind": "return", "title": "One combined answer"},
+    {"from": "vx", "to": "app", "label": "text.delta …", "kind": "event", "title": "The answer streams", "payload": {"type": "text.delta", "text": "Thread 218 is about …"}},
+    {"from": "vx", "to": "app", "label": "run.completed (3.5 s)", "kind": "event", "tone": "good", "title": "run.completed", "note": "The parent's `promptTokens` (6481) already **includes** the children's 2104 + 2158. Don't add parent and children together.", "payload": {"type": "run.completed", "runId": 451, "status": "SUCCEEDED", "usage": {"promptTokens": 6481}}},
+    {"divider": "afterwards"},
+    {"from": "app", "to": "vx", "label": "GET /v1/runs/451", "title": "Reading the run tree", "note": "Metadata only, scoped to the caller's client (Part 3)."},
+    {"from": "vx", "to": "app", "label": "tree with subRuns", "kind": "return", "title": "The tree", "payload": {"id": 451, "depth": 0, "parentRunId": null, "status": "SUCCEEDED", "steps": ["GUARD", "LLM_CALL", "AGENT_CALL:MODEL thread-summarizer", "AGENT_CALL:MODEL reply-suggester", "LLM_CALL", "VALIDATION"], "subRuns": [{"id": 452, "agent": "mailmole.thread-summarizer", "depth": 1, "parentRunId": 451, "steps": ["TOOL_CALL:PREFETCH", "GUARD", "LLM_CALL", "VALIDATION"], "subRuns": []}, {"id": 453, "agent": "mailmole.reply-suggester", "depth": 1, "parentRunId": 451, "steps": ["TOOL_CALL:PREFETCH", "GUARD", "LLM_CALL", "VALIDATION"], "subRuns": []}]}}
+  ]
+}
+</script>
+</div>
+
+<h3>Tools vs. agent calls</h3>
+<div class="table-wrap"><table>
+  <tr><th></th><th>Tool call</th><th>Agent call</th></tr>
+  <tr><td>What runs</td><td>an HTTP endpoint in your app</td><td>another Vortex agent (an LLM run)</td></tr>
+  <tr><td>Recorded as</td><td>a step on the parent run</td><td>a step on the parent <b>plus its own run row</b> (<code>parent_run_id</code>)</td></tr>
+  <tr><td>Can it call further?</td><td>no</td><td>yes: its own tools and agents, up to depth 3</td></tr>
+  <tr><td>Cost</td><td>your server</td><td>LLM tokens, counted in the shared budget</td></tr>
+  <tr><td>Result check</td><td><code>resultSchema</code></td><td>the child’s own output validation (<code>outputSchema</code> / TEXT limits)</td></tr>
+  <tr><td>Model’s view</td><td>name + description + args schema</td><td>identical shape, with a generated Takes/Returns line</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2 id="langgraph"><span class="part">Aside</span>“Does this look like LangGraph?”</h2>
+<p><b>Short answer: the <em>patterns</em> look like LangGraph, but Vortex sits at a different <em>layer</em>.</b> LangGraph is a library you use to write one app’s agent logic in code. Vortex is a shared service where many apps’ agents are stored as data and run.</p>
+
+<h3>What LangGraph is</h3>
+<p>A library (Python and JS) for building agent programs as a <b>graph</b> written in code:</p>
+<ul>
+  <li><b>Nodes</b>: functions, e.g. “call the model”, “run tools”, “summarize”.</li>
+  <li><b>Edges</b>: which node runs next. They can be conditional (“if the model asked for a tool, go to the tools node”) and can loop back.</li>
+  <li><b>State</b>: one shared object every node reads and updates.</li>
+  <li><b>Checkpointer</b>: saves that state after each step, so a conversation (“thread”) can be resumed, paused for human approval, or replayed.</li>
+  <li><b>Ready-made patterns</b>: a ReAct agent (model ↔ tools loop), a “supervisor” that delegates to other agents, subgraphs.</li>
+</ul>
+<p>The problem it solves: hand-written agent loops get tangled once you need branching, retries, memory and human approval. LangGraph gives that control flow a structure.</p>
+
+<h3>Why Vortex looks similar: the same industry patterns</h3>
+<div class="table-wrap"><table>
+  <tr><th>Vortex</th><th>LangGraph equivalent</th></tr>
+  <tr><td>Model loop: model → tool calls → results → model → answer (<code>runtime.service.ts</code>)</td><td>the prebuilt ReAct agent</td></tr>
+  <tr><td>Agent calls: a parent delegates to child agents (S2)</td><td>supervisor / “agent as a tool”</td></tr>
+  <tr><td>Sub-run with <code>parentRunId</code></td><td>subgraph</td></tr>
+  <tr><td>Stream events (<code>text.delta</code>, <code>agent.started</code>…)</td><td>stream modes (tokens, updates, events)</td></tr>
+  <tr><td>Sessions storing the chat transcript (S3; planned at the time, built 2026-11-22)</td><td>checkpointer threads</td></tr>
+  <tr><td>TOOL inputs resolved in dependency order</td><td>a small fixed graph (DAG) that runs before the model</td></tr>
+</table></div>
+<p>Anyone building agents ends up with a model ↔ tools loop and delegation. Recognizing them is correct; it doesn’t mean Vortex copied LangGraph or should have used it.</p>
+
+<h3>Where they really differ</h3>
+<div class="table-wrap"><table>
+  <tr><th></th><th>LangGraph</th><th>Vortex</th></tr>
+  <tr><td><b>What it is</b></td><td>a library inside <em>one</em> app’s code</td><td>a service <em>many</em> apps call over HTTP</td></tr>
+  <tr><td><b>Where an agent is defined</b></td><td>code (functions + graph wiring); a change is a deploy</td><td><b>data</b> in Postgres (definition + revisions); a change is a manifest apply, no deploy</td></tr>
+  <tr><td><b>Who decides the order of steps</b></td><td><b>you</b>, through explicit edges (or the model at conditional edges)</td><td><b>the model</b> picks tools/agents; Vortex only enforces limits</td></tr>
+  <tr><td><b>Deterministic workflows</b> (“always A → B → C”)</td><td>first-class</td><td>not yet (only the TOOL-input prefetch has a fixed order)</td></tr>
+  <tr><td><b>State during a run</b></td><td>one shared state object for all nodes</td><td>none shared: each run gets inputs and returns a validated output; a child sees only what the parent passes it</td></tr>
+  <tr><td><b>Pause / resume, human approval mid-run</b></td><td>built in (checkpoints + interrupts)</td><td>no; a run goes start → finish, and actions are done by the app</td></tr>
+  <tr><td><b>Multi-tenant platform</b> (clients, keys, scopes, namespaces)</td><td>not included</td><td>the core of Vortex</td></tr>
+  <tr><td><b>Security between app and AI</b> (signed tool calls, access policy, injection scan, restricted data)</td><td>you build it yourself</td><td>built into every run</td></tr>
+  <tr><td><b>What is stored</b></td><td>full state at every checkpoint</td><td>runs: metadata only; sessions (S3): encrypted transcript with retention</td></tr>
+  <tr><td><b>Validated output contract</b> (schema, retry, fallback)</td><td>you build it yourself</td><td>built in for every agent</td></tr>
+</table></div>
+
+<p>The biggest difference is <b>who owns the control flow</b>. In LangGraph, the developer draws the flowchart. In Vortex, the developer <em>declares</em> what an agent may use and its limits; the model chooses the path; Vortex enforces the rules around it. That’s what makes Vortex agents configurable as data, and later in a visual editor, without writing code.</p>
+
+<div class="callout"><span class="t">What to say if someone claims “this is just LangGraph”</span>“It uses the same agent patterns LangGraph uses: the model–tool loop and agents delegating to agents. But it’s a different layer. LangGraph is a library for writing one app’s agent flow in code. Vortex is the central agent service for all our apps: agents are data in a database, versioned and validated on save. Every app calls it over an API with its own keys. Tool calls are signed and access-checked, privacy rules and output contracts are enforced on every run, and each app gets streaming and run history without writing any agent code. If we ever need explicit step-by-step workflows, we could even use LangGraph <em>inside</em> Vortex’s runtime. It would replace one part, not the platform.”</div>
+
+<details class="more"><summary>What LangGraph has that Vortex doesn’t (yet)</summary>
+<ol>
+  <li><b>Explicit workflows</b>: “classify → if Finance, extract amount → draft reply”, always in that order. Today Vortex relies on the model choosing well.</li>
+  <li><b>Checkpoint and resume</b>: a run that pauses for “approve this action?” and continues later.</li>
+  <li><b>Replaying a past run step by step</b> (“time travel”), for debugging.</li>
+</ol>
+<p>None is needed for the MailMole mailbox chat, so the plan didn’t change. If a future case needs a fixed sequence or human approval mid-run, the cleanest option is a new definition kind, e.g. <code>kind: WORKFLOW</code>, with steps and edges stored as data. Using LangGraph.js inside Vortex’s runtime for that kind is the other reasonable option.</p>
+</details>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 2</span>What stops it going wrong</h2>
+<p>Once agents can call agents, five new failure modes appear:</p>
+<div class="table-wrap"><table>
+  <tr><th>Danger</th><th>Example</th><th>Guard</th></tr>
+  <tr><td>Infinite loop</td><td>A calls B, B calls A, forever</td><td>cycle check when saving</td></tr>
+  <tr><td>Chains too deep</td><td>A → B → C → D → E…, each adding seconds and tokens</td><td>depth ≤ 3, checked when saving <b>and</b> at run time</td></tr>
+  <tr><td>Runaway cost</td><td>every child has its own token limit, so the total is unlimited</td><td>one shared token budget for the whole tree</td></tr>
+  <tr><td>Runaway time</td><td>the child keeps working after the parent has given up</td><td>the child inherits the parent’s deadline</td></tr>
+  <tr><td>Orphan work</td><td>the user closes the browser, but children keep calling the LLM</td><td>one cancel signal reaches every sub-run</td></tr>
+</table></div>
+
+<h2><span class="part">Part 2</span>Cycles and depth, checked when saving</h2>
+<p><b>Depth</b> is the number of calls in a chain. App → A → B → C → D is 3 calls below A, the maximum (<code>MAX_AGENT_CALL_DEPTH = 3</code>).</p>
+<p>The tricky part: saving one agent can make a chain too deep <b>somewhere else</b>. This is the actual unit test:</p>
+<pre class="plain">already saved:   top → boss                 (top calls boss)
+                 mid → leaf → deep
+now saving:      boss → mid
+resulting chain: top → boss → mid → leaf → deep   = 4 calls  ✗</pre>
+<p>Looking only <em>below</em> <code>boss</code> gives boss → mid → leaf → deep = 3, which looks fine. But <code>top</code> already calls <code>boss</code>, so the real chain is 4. That’s why the check walks <b>down</b> (whom I call) and <b>up</b> (who calls me).</p>
+
+<figure class="code" data-file="src/modules/agents/definition/call-graph.ts" data-start="12">
+<script type="text/x-code">
+export async function checkCallGraph(root: string, rootCalls: string[], g: CallGraphLookup, maxDepth: number): Promise<string[]> {
+  const callsOf = (k: string) => (k === root ? Promise.resolve(rootCalls) : g.calls(k));
+
+  // Longest chain below root, and any cycle reachable from it.
+  let cycle: string[] | null = null;
+  const down = async (key: string, path: string[]): Promise<string[]> => {
+    let longest = [key];
+    for (const next of await callsOf(key)) {
+      if (path.includes(next)) {
+        cycle ??= [...path, key, next].slice([...path, key].indexOf(next));
+        continue;
+      }
+      const sub = await down(next, [...path, key]);
+      if (sub.length + 1 > longest.length) longest = [key, ...sub];
+      if (cycle) break;
+    }
+    return longest;
+  };
+  // Longest chain of callers above root (callers exclude root itself, so a cycle shows up below).
+  const up = async (key: string, seen: string[]): Promise<string[]> => {
+    let longest = [key];
+    for (const caller of await g.callers(key)) {
+      if (caller === root || seen.includes(caller)) continue;
+      const sub = await up(caller, [...seen, key]);
+      if (sub.length + 1 > longest.length) longest = [...sub, key];
+    }
+    return longest;
+  };
+
+  const below = await down(root, []);
+  if (cycle) return [`agents: calling would loop: ${(cycle as string[]).join(' → ')}`];
+  const above = await up(root, []);
+  const chain = [...above.slice(0, -1), ...below];
+  const depth = chain.length - 1;
+  if (depth > maxDepth) return [`agents: a call chain would be ${depth} calls deep (max ${maxDepth}): ${chain.join(' → ')}`];
+  return [];
+}
+</script>
+<ol class="notes">
+  <li data-line="12">Pure function over a lookup (<code>CallGraphLookup</code>: <code>calls(key)</code>, <code>callers(key)</code>). Returns a list of problems; empty means OK. Being pure is what makes the manifest twist below possible, and it’s unit-testable without a database.</li>
+  <li data-line="13">For the agent being saved, use the <b>new</b> call list from the request; for every other agent, its saved definition. Without this the check would test the old definition.</li>
+  <li data-line="17">Walk down, depth-first, remembering the <code>path</code> from the root to here.</li>
+  <li data-line="20">If the next agent is already on the path, we’ve found a loop.</li>
+  <li data-line="21">Cut out just the loop so the error is readable. <code>??=</code> keeps the first one found. Real message from the e2e test: <code>agents: calling would loop: c-sum → c-boss → c-sum</code>.</li>
+  <li data-line="25">Keep the <b>longest</b> chain below. Depth is about the worst path, not the first.</li>
+  <li data-line="26">Once a cycle is found, stop exploring: the answer is already “reject”.</li>
+  <li data-line="31">Walk up the same way, using <code>callers(key)</code>: “which agents’ definitions call this one?”. <code>seen</code> stops it going round in circles on bad data.</li>
+  <li data-line="34">Skips <code>root</code>: a loop through <code>root</code> is already reported by the downward walk.</li>
+  <li data-line="42">Cycles are reported first; with a cycle, “depth” means nothing.</li>
+  <li data-line="44"><code>above</code> ends with <code>root</code> and <code>below</code> starts with it, so <code>slice(0, -1)</code> removes the duplicate: <code>[top, boss] + [boss, mid, leaf, deep]</code> → <code>top → boss → mid → leaf → deep</code>.</li>
+  <li data-line="45">Agents − 1 = calls.</li>
+  <li data-line="46">The error prints the whole chain, so whoever wrote the definition can see which link to remove.</li>
+</ol>
+</figure>
+
+<h3>Where it runs: the validator</h3>
+<figure class="code" data-file="src/modules/agents/services/agent-validator.service.ts" data-start="121">
+<script type="text/x-code">
+    for (const [i, c] of doc.agents.entries()) {
+      const cp = (m: string) => p(`agents[${i}].${m}`);
+      if (!EXPOSE_AS_PATTERN.test(c.exposeAs)) cp('exposeAs: lowercase letters/digits/_ starting with a letter (max 64)');
+      if (exposed.has(c.exposeAs)) cp(`exposeAs: "${c.exposeAs}" is already used by a tool or agent`);
+      exposed.add(c.exposeAs);
+      if (childKeys.has(c.agent)) cp(`agent: "${c.agent}" is mapped twice`);
+      childKeys.add(c.agent);
+      if (c.agent === selfKey) cp("agent: an agent can't call itself");
+      else {
+        const child = await lookup.agent(c.agent);
+        if (!child) cp(`agent: no agent "${c.agent}"`);
+        else if (!this.access.canUseOwnedBy(ownerClientId, child.ownerClientId)) cp(`agent: "${c.agent}" can't be used by this agent's client`);
+        else if (!child.enabled) cp(`agent: "${c.agent}" is disabled`);
+        else if (child.kind !== 'TASK') cp(`agent: "${c.agent}" is a CHAT agent; only TASK agents can be called`);
+</script>
+<ol class="notes">
+  <li data-line="124"><code>exposed</code> already holds the tool names, so a tool and an agent can’t share a name.</li>
+  <li data-line="128">The simplest cycle, caught without a graph walk.</li>
+  <li data-line="130"><code>lookup</code> is the definition lookup: the database for a normal <code>PUT</code>, manifest-first for an apply.</li>
+  <li data-line="132">The same <code>AccessPolicy</code> as tools: an agent may call only its own client’s agents. Another client’s agent looks like a missing one at run time.</li>
+  <li data-line="134">Added in S3 (when CHAT agents existed): only TASK agents can be called. Decision D3.</li>
+</ol>
+</figure>
+<figure class="code" data-file="src/modules/agents/services/agent-validator.service.ts" data-start="149">
+<script type="text/x-code">
+    if (selfKey && problems.length === 0) {
+      // Also when this agent calls nothing: agents above it may now be too deep through it.
+      const graph = { calls: async (k: string) => (await lookup.agent(k))?.calls ?? [], callers: (k: string) => lookup.callers(k) };
+      (await checkCallGraph(selfKey, [...childKeys], graph, MAX_AGENT_CALL_DEPTH)).forEach(p);
+    }
+</script>
+<ol class="notes">
+  <li data-line="149">Only <b>when everything else is valid</b>: a graph walk over a missing child would produce confusing extra errors.</li>
+  <li data-line="150">Runs even when the agent calls nothing. Removing calls can’t make a chain longer, but the check is cheap, so no special case.</li>
+  <li data-line="152">Problems are added to the same list as every other rule, so a bad save returns all of them in one 422.</li>
+</ol>
+</figure>
+
+<h3>The manifest twist</h3>
+<p>A manifest may define a parent and its child together, and the child may not be in the database yet. Two pieces handle that:</p>
+<figure class="code" data-file="src/modules/registry/services/manifest.service.ts" data-start="79">
+<script type="text/x-code">
+    const lookup: DefinitionLookup = {
+      tool: async (key) => manifestTools.get(key) ?? (await db.tool(key)),
+      agent: async (key) => manifestAgents.get(key) ?? (await db.agent(key)),
+      callers: async (key) => [
+        ...(await db.callers(key)).filter((k) => !manifestAgents.has(k)), // their calls are being replaced
+        ...[...manifestAgents.values()].filter((a) => a.calls.includes(key)).map((a) => a.key),
+      ],
+    };
+</script>
+<ol class="notes">
+  <li data-line="81">The manifest’s version of an agent wins over the database’s: the check runs against the definitions as they <b>will</b> be.</li>
+  <li data-line="83">Callers from the database, minus manifest agents: their calls are being replaced, so their old rows no longer count.</li>
+  <li data-line="84">Plus manifest agents whose new definition calls this key.</li>
+</ol>
+</figure>
+<figure class="code" data-file="src/modules/registry/services/manifest.service.ts" data-start="140">
+<script type="text/x-code">
+/** Children before parents (validation already rejected cycles). */
+function callOrder(agents: PreparedAgent[]): PreparedAgent[] {
+  const byKey = new Map(agents.map((a) => [a.key, a]));
+  const out: PreparedAgent[] = [];
+  const done = new Set<string>();
+  const visit = (a: PreparedAgent) => {
+    if (done.has(a.key)) return;
+    done.add(a.key);
+    for (const c of a.document.agents) {
+      const child = byKey.get(c.agent);
+      if (child) visit(child);
+    }
+    out.push(a);
+  };
+  agents.forEach(visit);
+  return out;
+}
+</script>
+<ol class="notes">
+  <li data-line="141">Write <b>children before parents</b>: an <code>agent_calls</code> row stores the child’s database id, so the child row must exist first.</li>
+  <li data-line="148">A depth-first post-order: visit each child (if it’s in this manifest), then push the agent itself.</li>
+  <li data-line="152">Validation has already rejected cycles, so this ordering always exists (a topological sort of a graph known to be acyclic). The e2e test lists the parent first in the manifest; it still applies.</li>
+</ol>
+</figure>
+
+<div class="card" id="graph-lab">
+  <h3 style="margin-top:0">Try it: the cycle and depth checker</h3>
+  <p class="small muted">The same algorithm as <code>call-graph.ts</code>, running in your browser. Each row is an agent; tick the agents it calls. Pick which agent you are <b>saving</b>: its row is the new definition in your <code>PUT</code>, the other rows are what’s already in the database. Max depth is 3.</p>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 12px">
+    <button class="btn" data-preset="unit">Unit test: 4 deep</button>
+    <button class="btn" data-preset="ok">Without top → boss</button>
+    <button class="btn" data-preset="loop">A loop</button>
+    <button class="btn" data-preset="self">Self-call</button>
+    <button class="btn" data-preset="clear">Clear</button>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;align-items:start">
+    <div><svg id="gl-svg" viewBox="0 0 360 300" style="width:100%;max-width:420px;display:block" role="img" aria-label="Agent call graph"></svg></div>
+    <div>
+      <label class="small" for="gl-root"><b>Saving</b> </label>
+      <select id="gl-root" style="font:inherit;margin:0 0 8px 4px"></select>
+      <div class="table-wrap"><table id="gl-matrix" style="font-size:13px"></table></div>
+    </div>
+  </div>
+  <div id="gl-out" style="margin-top:12px"></div>
+</div>
+<script>
+(function () {
+  const NODES = ['top', 'boss', 'mid', 'leaf', 'deep', 'a'];
+  const MAX = 3;
+  const key = (k) => 'acme.' + k;
+  const PRESETS = {
+    unit: { root: 'boss', calls: { top: ['boss'], boss: ['mid'], mid: ['leaf'], leaf: ['deep'], deep: [], a: [] } },
+    ok: { root: 'boss', calls: { top: [], boss: ['mid'], mid: ['leaf'], leaf: ['deep'], deep: [], a: [] } },
+    loop: { root: 'boss', calls: { top: [], boss: ['a'], mid: [], leaf: [], deep: [], a: ['boss'] } },
+    self: { root: 'boss', calls: { top: [], boss: ['boss'], mid: [], leaf: [], deep: [], a: [] } },
+    clear: { root: 'boss', calls: { top: [], boss: [], mid: [], leaf: [], deep: [], a: [] } },
+  };
+  let root, calls;
+  const load = (p) => { root = PRESETS[p].root; calls = JSON.parse(JSON.stringify(PRESETS[p].calls)); };
+
+  // call-graph.ts, synchronous: callsOf(root) is the new definition, everything else the saved one.
+  function checkCallGraph(rootKey, rootCalls, maxDepth) {
+    const callsOf = (k) => (k === rootKey ? rootCalls : calls[k]);
+    const callersOf = (k) => NODES.filter((n) => calls[n].includes(k));
+    let cycle = null;
+    const down = (k, path) => {
+      let longest = [k];
+      for (const next of callsOf(k)) {
+        if (path.includes(next)) { cycle = cycle || [...path, k, next].slice([...path, k].indexOf(next)); continue; }
+        const sub = down(next, [...path, k]);
+        if (sub.length + 1 > longest.length) longest = [k, ...sub];
+        if (cycle) break;
+      }
+      return longest;
+    };
+    const up = (k, seen) => {
+      let longest = [k];
+      for (const c of callersOf(k)) {
+        if (c === rootKey || seen.includes(c)) continue;
+        const sub = up(c, [...seen, k]);
+        if (sub.length + 1 > longest.length) longest = [...sub, k];
+      }
+      return longest;
+    };
+    const below = down(rootKey, []);
+    if (cycle) return { problems: ['agents: calling would loop: ' + cycle.map(key).join(' → ')], hot: cycle };
+    const above = up(rootKey, []);
+    const chain = [...above.slice(0, -1), ...below];
+    const depth = chain.length - 1;
+    if (depth > maxDepth) return { problems: [`agents: a call chain would be ${depth} calls deep (max ${maxDepth}): ${chain.map(key).join(' → ')}`], hot: chain };
+    return { problems: [], chain, depth };
+  }
+
+  const $ = (id) => document.getElementById(id);
+  const e = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const POS = {};
+  NODES.forEach((n, i) => { const a = -Math.PI / 2 + (i * 2 * Math.PI) / NODES.length; POS[n] = { x: 180 + 120 * Math.cos(a), y: 150 + 115 * Math.sin(a) }; });
+
+  function pairs(list) { const s = new Set(); for (let i = 0; i + 1 < list.length; i++) s.add(list[i] + '>' + list[i + 1]); return s; }
+
+  function draw(hot, good) {
+    const R = 26;
+    let out = '<defs>' + [['b', 'var(--ink-3)'], ['h', 'var(--bad)'], ['g', 'var(--good)']].map(([id, c]) =>
+      `<marker id="gl-m-${id}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill:${c}"/></marker>`).join('') + '</defs>';
+    for (const from of NODES) for (const to of calls[from]) {
+      const A = POS[from], B = POS[to];
+      const k = from + '>' + to;
+      const tone = hot.has(k) ? 'h' : good.has(k) ? 'g' : 'b';
+      const color = tone === 'h' ? 'var(--bad)' : tone === 'g' ? 'var(--good)' : 'var(--ink-3)';
+      if (from === to) {
+        out += `<path d="M${A.x - 10},${A.y - R + 2} C${A.x - 40},${A.y - R - 45} ${A.x + 40},${A.y - R - 45} ${A.x + 10},${A.y - R + 2}" fill="none" style="stroke:${color}" stroke-width="2" marker-end="url(#gl-m-${tone})"/>`;
+        continue;
+      }
+      const dx = B.x - A.x, dy = B.y - A.y, len = Math.hypot(dx, dy), ux = dx / len, uy = dy / len;
+      const sx = A.x + ux * R, sy = A.y + uy * R, ex = B.x - ux * (R + 2), ey = B.y - uy * (R + 2);
+      const cx = (sx + ex) / 2 - uy * 22, cy = (sy + ey) / 2 + ux * 22;
+      out += `<path d="M${sx},${sy} Q${cx},${cy} ${ex},${ey}" fill="none" style="stroke:${color}" stroke-width="${tone === 'b' ? 1.5 : 2.5}" marker-end="url(#gl-m-${tone})"/>`;
+    }
+    for (const n of NODES) {
+      const p = POS[n], isRoot = n === root;
+      out += `<g><circle cx="${p.x}" cy="${p.y}" r="${R}" style="fill:${isRoot ? 'var(--accent-soft)' : 'var(--surface)'};stroke:${isRoot ? 'var(--accent)' : 'var(--line-2, var(--line))'}" stroke-width="${isRoot ? 2.5 : 1.5}"/>` +
+        `<text x="${p.x}" y="${p.y + 4}" text-anchor="middle" style="fill:var(--ink);font:600 12px var(--sans)">${n}</text></g>`;
+    }
+    $('gl-svg').innerHTML = out;
+  }
+
+  function matrix() {
+    let h = '<tr><th>calls →</th>' + NODES.map((n) => `<th style="text-align:center">${n}</th>`).join('') + '</tr>';
+    for (const r of NODES) {
+      const isRoot = r === root;
+      h += `<tr${isRoot ? ' style="background:var(--accent-soft)"' : ''}><td><b>${r}</b>${isRoot ? ' <span class="small">(saving)</span>' : ' <span class="small muted">(saved)</span>'}</td>`;
+      for (const c of NODES) {
+        const dis = r === c && !isRoot ? ' disabled' : '';
+        h += `<td style="text-align:center"><input type="checkbox" data-r="${r}" data-c="${c}"${calls[r].includes(c) ? ' checked' : ''}${dis} aria-label="${r} calls ${c}"></td>`;
+      }
+      h += '</tr>';
+    }
+    $('gl-matrix').innerHTML = h;
+  }
+
+  function run() {
+    const out = [];
+    let hot = new Set(), good = new Set();
+    const rootCalls = NODES.filter((n) => calls[root].includes(n));
+    const selfAt = rootCalls.indexOf(root);
+    if (selfAt >= 0) {
+      out.push(`<div class="callout bad"><span class="t">422 DEFINITION_INVALID</span><code>agents[${selfAt}].agent: an agent can't call itself</code><br><span class="small">Caught by the validator’s per-child rule (line 128). The graph walk doesn’t run, because there are already problems.</span></div>`);
+      hot = new Set([root + '>' + root]);
+    } else {
+      const r = checkCallGraph(root, rootCalls, MAX);
+      if (r.problems.length) {
+        out.push(`<div class="callout bad"><span class="t">422 DEFINITION_INVALID</span><code>${e(r.problems[0])}</code></div>`);
+        hot = pairs(r.hot);
+      } else {
+        good = pairs(r.chain);
+        out.push(`<div class="callout good"><span class="t">200: saves</span>Longest chain through <code>${key(root)}</code>: <code>${e(r.chain.map(key).join(' → '))}</code> = ${r.depth} call${r.depth === 1 ? '' : 's'} (max ${MAX}). <span class="small muted">(The real function just returns <code>[]</code>; the chain is shown here for learning.)</span></div>`);
+        if (r.depth === MAX) out.push(`<p class="small">At run time, the deepest agent in this chain runs at depth 3, so it is <b>never offered</b> agent calls (<code>depth &lt; MAX_AGENT_CALL_DEPTH</code>).</p>`);
+      }
+    }
+    $('gl-out').innerHTML = out.join('');
+    draw(hot, good);
+  }
+
+  function render() {
+    $('gl-root').innerHTML = NODES.map((n) => `<option value="${n}"${n === root ? ' selected' : ''}>${key(n)}</option>`).join('');
+    matrix();
+    run();
+  }
+
+  $('gl-matrix').addEventListener('change', (ev) => {
+    const t = ev.target; if (!t.dataset || !t.dataset.r) return;
+    const list = calls[t.dataset.r];
+    if (t.checked && !list.includes(t.dataset.c)) list.push(t.dataset.c);
+    if (!t.checked) calls[t.dataset.r] = list.filter((x) => x !== t.dataset.c);
+    run();
+  });
+  $('gl-root').addEventListener('change', (ev) => {
+    if (calls[root].includes(root)) calls[root] = calls[root].filter((x) => x !== root); // only the saved agent may try a self-call
+    root = ev.target.value; render();
+  });
+  document.querySelectorAll('#graph-lab [data-preset]').forEach((b) => b.addEventListener('click', () => { load(b.dataset.preset); render(); }));
+  load('unit');
+  render();
+})();
+</script>
+
+<h2><span class="part">Part 2</span>The runtime check: the real backstop</h2>
+<p>The save-time check isn’t enough alone. Two people saving at the same moment could each pass validation and together create a chain that’s too deep. So every run checks again, in the menu loop you saw in Step A (line 205): <code>depth &lt; MAX_AGENT_CALL_DEPTH</code>.</p>
+<p>A run at depth 3 is <b>never offered agent calls</b>; the model can’t even see them. Even if a loop somehow got into the database, recursion stops at depth 3. It cannot run forever.</p>
+
+<h2><span class="part">Part 2</span>One token budget for the whole tree</h2>
+<p><code>limits.maxTotalTokens</code> caps one run’s tokens. Suppose the parent allows 20,000 and each child has its own 20,000. Three children, plus their own children, could spend many times what the parent’s author intended. <b>A cap per run doesn’t cap the request.</b></p>
+
+<figure class="code" data-file="src/modules/runtime/services/token-budget.ts" data-start="5">
+<script type="text/x-code">
+export class TokenBudget {
+  private used = 0;
+
+  constructor(
+    private readonly max: number | null,
+    private readonly parent?: TokenBudget,
+  ) {}
+
+  add(tokens: number): void {
+    this.used += tokens;
+    this.parent?.add(tokens);
+  }
+
+  exceeded(): boolean {
+    return (this.max !== null && this.used > this.max) || (this.parent?.exceeded() ?? false);
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="9"><code>max</code> is this run’s own <code>maxTotalTokens</code>, or <code>null</code> (no cap of its own; the default).</li>
+  <li data-line="10">The link up the tree. A top-level run has no parent budget.</li>
+  <li data-line="15"><b><code>add()</code> goes up the chain.</b> A token spent by a grandchild is counted in the child’s, the parent’s and the root’s budget.</li>
+  <li data-line="19"><b><code>exceeded()</code> looks up too.</b> A child stops if its own cap <em>or any ancestor’s</em> cap is passed. A child with <code>max: null</code> is still limited by its parent.</li>
+</ol>
+</figure>
+
+<p>Each run creates its budget, chained to the parent’s, next to its deadline:</p>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="136">
+<script type="text/x-code">
+    const limits = agent.limits as AgentDocument['limits'];
+    // A sub-run never outlives its parent, and its tokens count against every ancestor's budget.
+    const deadline = parent ? Math.min(started + limits.timeoutMs, parent.deadline) : started + limits.timeoutMs;
+    const budget = new TokenBudget(limits.maxTotalTokens, parent?.budget);
+</script>
+<ol class="notes">
+  <li data-line="138">The deadline (next section).</li>
+  <li data-line="139"><code>parent?.budget</code> is the <b>same object</b> the parent is using, not a copy. That’s what makes the sharing real, and why it works for children running in parallel.</li>
+</ol>
+</figure>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="283">
+<script type="text/x-code">
+        usage.promptTokens += res.promptTokens;
+        usage.completionTokens += res.completionTokens;
+        usage.provider = res.provider;
+        usage.model = res.model;
+        budget.add(res.promptTokens + res.completionTokens);
+        await sink.step({ kind: 'LLM_CALL', name: res.provider, ok: true, ms: res.ms, bytes: Buffer.byteLength(res.text) });
+        sink.trace('answers', res.toolCalls.length ? { text: res.text, toolCalls: res.toolCalls } : res.text);
+
+        if (budget.exceeded()) return await finish('FAILED', agent.fallbackOutput, 'token_budget');
+</script>
+<ol class="notes">
+  <li data-line="287">After every LLM call: charge this run and every ancestor.</li>
+  <li data-line="291">If any budget in the chain is over, this run ends <code>FAILED token_budget</code> with its fallback. In a child, the parent then sees <code>AGENT_FAILED</code>, and (line 329) checks its own budget after the round, which is also over.</li>
+</ol>
+</figure>
+
+<h3>The e2e test, by the numbers</h3>
+<p>Parent <code>c-heavyboss</code> has <code>maxTotalTokens: 1500</code>. Its child <code>c-heavy</code> uses 905 tokens per LLM call (900 prompt + 5 completion). The fake model keeps calling the child.</p>
+<pre class="plain">parent LLM call 1     +15   → total   15
+child #1 LLM call    +905   → total  920   (under 1500) → child SUCCEEDED
+parent LLM call 2     +15   → total  935
+child #2 LLM call    +905   → total 1840   (over!)      → child #2 FAILED token_budget
+parent checks after the round → exceeded             → parent FAILED token_budget</pre>
+<p>The test asserts exactly this: sub-runs <code>['SUCCEEDED:', 'FAILED:token_budget']</code>, parent <code>FAILED token_budget</code>.</p>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Failure path 1: the shared budget runs out inside a child",
+  "subtitle": "The e2e test “one token budget covers the parent and all its sub-runs”",
+  "intro": "`c-heavyboss` (maxTotalTokens 1500) keeps calling `c-heavy` (no cap of its own, 905 tokens per call). Watch the **one** budget chain: each child’s `TokenBudget` points at the parent’s object.",
+  "lanes": [
+    {"id": "app", "label": "Caller", "sub": "POST /v1/runs"},
+    {"id": "vx", "label": "Parent run", "sub": "c-heavyboss · max 1500"},
+    {"id": "llm", "label": "Model", "sub": "fake LLM"},
+    {"id": "child", "label": "Sub-runs", "sub": "c-heavy · max null"},
+    {"id": "budget", "label": "TokenBudget", "sub": "parent's object"}
+  ],
+  "steps": [
+    {"from": "app", "to": "vx", "label": "run c-heavyboss", "title": "A JSON run", "payload": {"agent": "e2e.c-heavyboss", "subject": "user:42", "inputs": {}}},
+    {"from": "vx", "to": "budget", "label": "new TokenBudget(1500)", "title": "Root budget created", "note": "No parent, so it is the top of the chain.", "where": "runtime.service.ts:139"},
+    {"from": "vx", "to": "llm", "label": "LLM call 1", "title": "Parent step 1"},
+    {"from": "llm", "to": "vx", "label": "call heavy (15 tok)", "kind": "return", "title": "The model calls the child"},
+    {"from": "vx", "to": "budget", "label": "add(15) → 15", "title": "Charged", "note": "`exceeded()` → false."},
+    {"from": "vx", "to": "child", "label": "sub-run #1", "title": "Child budget chained to the parent's", "note": "`new TokenBudget(null, parentBudget)`: no own cap, but `exceeded()` asks the parent."},
+    {"from": "child", "to": "llm", "label": "LLM call", "title": "Child's own model call"},
+    {"from": "llm", "to": "child", "label": "905 tokens", "kind": "return", "title": "900 prompt + 5 completion"},
+    {"from": "child", "to": "budget", "label": "add(905) → 920", "title": "Charged to child AND parent", "note": "Child total 905, parent total 920. 920 ≤ 1500 → not exceeded."},
+    {"from": "child", "to": "vx", "label": "SUCCEEDED", "kind": "return", "tone": "good", "title": "Child #1 succeeds", "note": "Output goes back to the parent model. After the round, the parent checks: 920, fine → next step."},
+    {"from": "vx", "to": "llm", "label": "LLM call 2", "title": "Parent step 2"},
+    {"from": "llm", "to": "vx", "label": "call heavy (15 tok)", "kind": "return", "title": "Calls the child again"},
+    {"from": "vx", "to": "budget", "label": "add(15) → 935", "title": "Charged"},
+    {"from": "vx", "to": "child", "label": "sub-run #2", "title": "Second sub-run"},
+    {"from": "child", "to": "llm", "label": "LLM call", "title": "The call that tips it over", "note": "Tokens are only known **after** a call finishes, so a budget can be exceeded by one call."},
+    {"from": "llm", "to": "child", "label": "905 tokens", "kind": "return", "title": "905 more"},
+    {"from": "child", "to": "budget", "label": "add(905) → 1840", "tone": "bad", "title": "Over the parent's cap", "note": "Child: `max` is null, but `parent.exceeded()` → 1840 > 1500 → true."},
+    {"from": "child", "to": "vx", "label": "FAILED token_budget", "kind": "return", "tone": "bad", "title": "Child #2 fails", "note": "Line 291 in the child's `execute`. The parent's model would get `AGENT_FAILED`, never the child's fallback. An `AGENT_CALL(FAILED)` step is written on the parent.", "payload": {"status": "FAILED", "failReason": "token_budget", "output": "No summary."}},
+    {"from": "vx", "to": "vx", "label": "budget.exceeded() → true", "tone": "bad", "title": "Parent checks after the round", "note": "Line 329: the children's spending is already in its budget. No more model calls.", "where": "runtime.service.ts:329"},
+    {"from": "vx", "to": "app", "label": "200 · FAILED token_budget", "kind": "return", "tone": "bad", "title": "The outcome is in status", "note": "Always 200 once the run started; the fallback is the output.", "payload": {"status": "FAILED", "failReason": "token_budget", "output": "No answer.", "subRuns (GET /v1/runs/:id)": ["SUCCEEDED:", "FAILED:token_budget"]}}
+  ]
+}
+</script>
+</div>
+
+<h2><span class="part">Part 2</span>Deadlines: a child never outlives its parent</h2>
+<p>The parent has <code>timeoutMs: 60000</code>. 55 s have passed when it calls a child whose own timeout is 25 s. If the child takes all 25 s, the parent has already timed out at 60 s, and the child’s work (and tokens) are wasted. Line 138 above fixes it:</p>
+<pre class="plain">deadline = parent ? Math.min(started + limits.timeoutMs, parent.deadline) : started + limits.timeoutMs
+
+parent:  started 0 s,  deadline 60 s
+child:   started 55 s, own timeout 25 s → min(80 s, 60 s) = 60 s   → the child gets 5 s, not 25 s</pre>
+<p>The deadline is an <b>absolute timestamp</b>, not a duration, so everything below can compute “how much time is left” without knowing who called it:</p>
+<figure class="code" data-file="src/modules/tools/services/tool-executor.service.ts" data-start="69">
+<script type="text/x-code">
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const remaining = ctx.deadline === undefined ? Infinity : ctx.deadline - Date.now();
+      if (remaining <= 0) return fail('TIMEOUT', 'Run deadline exceeded', attempt - 1);
+
+      const outcome = await adapter.invoke({ tool, args, ctx, callId, timeoutMs: Math.min(tool.provider.timeoutMs, remaining) });
+</script>
+<ol class="notes">
+  <li data-line="70">Time left, from the run’s absolute deadline.</li>
+  <li data-line="71">No time left: the tool call fails with <code>TIMEOUT</code> and never starts.</li>
+  <li data-line="73">The per-call timeout is the provider’s timeout <b>or</b> the time left, whichever is smaller. <code>llm-gateway.service.ts:102</code> does the same for each LLM call, and stops trying fallback providers when time runs out (→ <code>FAILED timeout</code>).</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 2</span>Cancellation: the user leaves, everything stops</h2>
+<pre class="plain">Browser closes the panel
+  → MailMole's route sees 'close' and aborts its fetch to Vortex           (S1)
+  → Vortex runs.controller.ts: res.on('close') → abort.abort()
+  → abort.signal was passed into run / runStream → execute(…, { signal })
+  → runAgentCall passes the SAME signal to the child: execute(…, { signal: ctx.signal, parent })
+  → and the child passes it to its children…</pre>
+<p>There is exactly <b>one <code>AbortSignal</code> object</b> for the whole tree. When it fires:</p>
+<ul>
+  <li><b>An LLM request in flight</b> is aborted: its <code>fetch</code> uses the signal, throws <code>LlmAbortedError</code>, and the run ends <code>CANCELLED</code>.</li>
+  <li><b>A tool call in flight</b> is aborted: <code>http-tool.adapter.ts:52</code> uses <code>AbortSignal.any([AbortSignal.timeout(timeoutMs), ctx.signal])</code>, which fires on whichever comes first, the per-call timeout or the user leaving.</li>
+  <li><b>Between steps</b>, <code>signal?.aborted</code> is checked before new work (lines 172 and 250).</li>
+</ul>
+<figure class="code" data-file="src/modules/runtime/controllers/runs.controller.ts" data-start="35">
+<script type="text/x-code">
+    // Either way, the caller going away cancels the run (stops model and tool calls, status CANCELLED).
+    const abort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abort.abort();
+    });
+    if (!String(req.headers.accept ?? '').includes('text/event-stream')) {
+      const result = await this.runtime.run(client, body, abort.signal);
+      if (!res.writableEnded && !abort.signal.aborted) res.status(200).json(result);
+      return;
+</script>
+<ol class="notes">
+  <li data-line="36">One <code>AbortController</code> per HTTP request: the root of the whole tree’s cancellation.</li>
+  <li data-line="37"><code>'close'</code> fires when the connection ends, including after a normal response. <code>!res.writableEnded</code> means “closed before we finished”, i.e. the caller went away.</li>
+  <li data-line="41"><b>Changed after S2.</b> While writing Part 2 I found that the plain JSON path got no signal: a caller disconnecting from a JSON request left the run going until it finished or hit its deadline. Fixed on 2026-11-22 (“plain JSON runs now cancel when the caller disconnects”); at S2 time only the streamed path below was wired.</li>
+  <li data-line="42">Don’t write to a socket that is already gone.</li>
+</ol>
+</figure>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="272">
+<script type="text/x-code">
+        } catch (e) {
+          if (e instanceof LlmAbortedError || signal?.aborted) return await cancelled();
+</script>
+<ol class="notes">
+  <li data-line="273">An aborted LLM call (or any failure after the signal fired) ends the run <code>CANCELLED</code> with its fallback. No cache written, no more tokens spent. In a child, the parent’s model would get <code>AGENT_CANCELLED</code>, but the parent itself is cancelled at the top of its next loop (line 250).</li>
+</ol>
+</figure>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Failure path 2: the user closes the panel while a child is working",
+  "subtitle": "One AbortSignal, passed down the tree",
+  "intro": "This is what the code does. Cancellation itself was verified live in S1 (run 286); there is no separate live or e2e test for cancelling **during a sub-run**, but sub-runs use the very same signal object.",
+  "lanes": [
+    {"id": "ui", "label": "Browser", "sub": "MailMole frontend"},
+    {"id": "app", "label": "MailMole", "sub": "backend route"},
+    {"id": "ctl", "label": "RunsController", "sub": "AbortController"},
+    {"id": "vx", "label": "Parent run", "sub": "depth 0"},
+    {"id": "child", "label": "Sub-run", "sub": "depth 1"},
+    {"id": "llm", "label": "Model", "sub": "LLM gateway"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "ask", "title": "User asks a question", "note": "The browser only talks to MailMole (decision D4)."},
+    {"from": "app", "to": "ctl", "label": "POST /v1/runs (SSE)", "title": "MailMole calls Vortex", "note": "Its own `fetch` has an abort controller tied to the browser connection."},
+    {"from": "ctl", "to": "ctl", "label": "new AbortController", "title": "Root of cancellation", "note": "`res.on('close', () => { if (!res.writableEnded) abort.abort(); })`", "where": "runs.controller.ts:36"},
+    {"from": "ctl", "to": "vx", "label": "runStream(…, abort.signal)", "title": "Signal goes into execute()", "payload": {"opts": {"emitter": "SseEmitter", "signal": "abort.signal"}}},
+    {"from": "vx", "to": "llm", "label": "step 1", "title": "Parent model call (fetch with the signal)"},
+    {"from": "llm", "to": "vx", "label": "call summarize_thread", "kind": "return", "title": "The model delegates"},
+    {"from": "vx", "to": "child", "label": "execute(…, { signal })", "title": "Same signal object", "note": "`{ signal: ctx.signal, parent: {...} }`. Not a new controller, not a copy.", "where": "runtime.service.ts:539"},
+    {"from": "child", "to": "llm", "label": "LLM call in flight", "title": "The child is mid-call", "note": "The provider `fetch` uses `AbortSignal.any([timeout, signal])`."},
+    {"from": "ui", "to": "app", "label": "panel closed", "kind": "event", "tone": "bad", "title": "The user leaves", "note": "The browser connection closes."},
+    {"from": "app", "to": "ctl", "label": "fetch aborted → close", "kind": "event", "tone": "bad", "title": "MailMole aborts its request", "note": "S1 wiring: the route sees `close` and aborts its fetch to Vortex. The TCP connection to Vortex closes."},
+    {"from": "ctl", "to": "ctl", "label": "abort.abort()", "tone": "bad", "title": "'close' before the response ended", "note": "`res.writableEnded` is false → the signal fires. Every holder of the signal sees it at once."},
+    {"from": "llm", "to": "child", "label": "AbortError", "kind": "return", "tone": "bad", "title": "In-flight call aborted", "note": "The gateway throws `LlmAbortedError` (it never tries a fallback provider for an abort)."},
+    {"from": "child", "to": "child", "label": "finish CANCELLED", "title": "Child ends CANCELLED", "note": "Line 273. Its row: `status CANCELLED, failReason cancelled`.", "where": "runtime.service.ts:273"},
+    {"from": "child", "to": "vx", "label": "status CANCELLED", "kind": "return", "title": "Back in runAgentCall", "note": "An `AGENT_CALL(CANCELLED)` step on the parent; the call result would be `AGENT_CANCELLED`."},
+    {"from": "vx", "to": "vx", "label": "signal.aborted → cancelled()", "tone": "bad", "title": "Parent stops at the top of its loop", "note": "Line 250, before any new model call. Status `CANCELLED`. No more tokens spent anywhere in the tree.", "where": "runtime.service.ts:250"},
+    {"from": "vx", "to": "ctl", "label": "run.completed (nobody listening)", "kind": "event", "title": "The final event goes nowhere", "note": "The socket is already closed; the run rows are the record."}
+  ]
+}
+</script>
+</div>
+
+<h2><span class="part">Part 2</span>All guards in one table</h2>
+<div class="table-wrap"><table>
+  <tr><th>Guard</th><th>When</th><th>Where</th><th>Result</th></tr>
+  <tr><td>No self-call, no loop</td><td>save</td><td>validator line 128; <code>call-graph.ts</code> <code>down()</code></td><td>422 <code>calling would loop: …</code></td></tr>
+  <tr><td>Depth ≤ 3 (above + below)</td><td>save</td><td><code>call-graph.ts</code> <code>up()</code> + <code>down()</code></td><td>422 <code>… 4 calls deep (max 3): …</code></td></tr>
+  <tr><td>Child exists, same owner, enabled (TASK, since S3)</td><td>save, and every run</td><td>validator; runtime menu</td><td>422 / not offered (<code>AGENT_UNAVAILABLE</code> step)</td></tr>
+  <tr><td>Depth at run time</td><td>every run</td><td><code>depth &lt; MAX_AGENT_CALL_DEPTH</code></td><td>depth-3 runs get no agent calls</td></tr>
+  <tr><td>Token budget for the tree</td><td>after every LLM call and round</td><td><code>TokenBudget</code></td><td><code>FAILED token_budget</code></td></tr>
+  <tr><td>Deadline</td><td>every LLM/tool call</td><td><code>Math.min(…, parent.deadline)</code></td><td><code>FAILED timeout</code></td></tr>
+  <tr><td>Cancellation</td><td>continuously</td><td>one shared <code>AbortSignal</code></td><td>every run <code>CANCELLED</code></td></tr>
+  <tr><td>Child’s arguments</td><td>each call</td><td>the child’s own input validation</td><td><code>ARGS_INVALID</code> back to the model, no sub-run</td></tr>
+  <tr><td>Calls per mapping / per step</td><td>each call</td><td><code>maxCalls</code>, <code>maxToolCallsPerStep</code></td><td><code>CALL_LIMIT</code> / <code>TOO_MANY_CALLS</code> to the model</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 3</span>What gets recorded</h2>
+<p>Parts 1 and 2 covered how a call runs and what keeps it safe. Part 3 is where you look afterwards. Three questions, three places:</p>
+<div class="table-wrap"><table>
+  <tr><th>Question</th><th>Where</th><th>Written when</th></tr>
+  <tr><td>Who <b>may</b> call whom?</td><td><code>agent_calls</code> table (definition)</td><td>when an agent is saved</td></tr>
+  <tr><td>Who <b>did</b> call whom, and how did it go?</td><td><code>agent_runs.parent_run_id</code> + <code>depth</code>, <code>AGENT_CALL</code> steps (history)</td><td>during every run</td></tr>
+  <tr><td>What’s happening <b>right now</b>?</td><td>stream events <code>tool.*</code> / <code>agent.*</code> (live)</td><td>while a streamed run is going</td></tr>
+</table></div>
+
+<h3>The migration: add-only</h3>
+<figure class="code" data-file="drizzle/0005_agent_calls.sql" data-start="1" data-lang="sql">
+<script type="text/x-code">
+ALTER TYPE "public"."step_kind" ADD VALUE 'AGENT_CALL';--> statement-breakpoint
+CREATE TABLE "agent_calls" (
+	"id" bigint PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "agent_calls_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1),
+	"agent_id" bigint NOT NULL,
+	"child_agent_id" bigint NOT NULL,
+	"expose_as" text NOT NULL,
+	"description_override" text,
+	"max_calls" integer DEFAULT 3 NOT NULL
+);
+--> statement-breakpoint
+ALTER TABLE "agent_runs" ADD COLUMN "parent_run_id" bigint;--> statement-breakpoint
+ALTER TABLE "agent_runs" ADD COLUMN "depth" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "agent_calls" ADD CONSTRAINT "agent_calls_agent_id_agents_id_fk" FOREIGN KEY ("agent_id") REFERENCES "public"."agents"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "agent_calls" ADD CONSTRAINT "agent_calls_child_agent_id_agents_id_fk" FOREIGN KEY ("child_agent_id") REFERENCES "public"."agents"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+CREATE UNIQUE INDEX "agent_calls_agent_expose_as_uq" ON "agent_calls" USING btree ("agent_id","expose_as");--> statement-breakpoint
+CREATE UNIQUE INDEX "agent_calls_agent_child_uq" ON "agent_calls" USING btree ("agent_id","child_agent_id");--> statement-breakpoint
+CREATE INDEX "agent_calls_child_agent_id_idx" ON "agent_calls" USING btree ("child_agent_id");--> statement-breakpoint
+ALTER TABLE "agent_runs" ADD CONSTRAINT "agent_runs_parent_run_id_agent_runs_id_fk" FOREIGN KEY ("parent_run_id") REFERENCES "public"."agent_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "agent_runs_parent_run_id_idx" ON "agent_runs" USING btree ("parent_run_id");
+</script>
+<ol class="notes">
+  <li data-line="1">A new step kind for the parent’s record of each call. Adding an enum value is safe on a live table.</li>
+  <li data-line="2">One row per mapping: “agent X may call agent Y as <code>expose_as</code>”. Generated by drizzle-kit from <code>schema.ts</code>; no hand-written SQL.</li>
+  <li data-line="11">Two new nullable/defaulted columns on <code>agent_runs</code>: existing rows become top-level runs (<code>NULL</code>, depth 0). Nothing existing changed.</li>
+  <li data-line="14">The child FK has <code>ON DELETE no action</code>: Postgres refuses to delete an agent someone calls.</li>
+  <li data-line="17">The reverse index: “who calls this agent?”, used by the depth check’s upward walk.</li>
+  <li data-line="18">A self-reference: runs point at runs. <code>ON DELETE set null</code>.</li>
+</ol>
+</figure>
+
+<h3>The definition: <code>agent_calls</code></h3>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="270">
+<script type="text/x-code">
+export const agentCalls = pgTable(
+  'agent_calls',
+  {
+    id: id(),
+    agentId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => agents.id, { onDelete: 'cascade' }),
+    childAgentId: bigint({ mode: 'number' })
+      .notNull()
+      .references(() => agents.id), // no cascade: an agent another agent calls can't be deleted
+    exposeAs: text().notNull(), // name the calling model sees: 'summarize_thread'
+    descriptionOverride: text(),
+    maxCalls: integer().notNull().default(3), // per run
+    surface: jsonb().$type<{ kind: string; idPath?: string }>(), // artifact settings (null: result only goes to the model)
+  },
+  (t) => [
+    uniqueIndex('agent_calls_agent_expose_as_uq').on(t.agentId, t.exposeAs),
+    uniqueIndex('agent_calls_agent_child_uq').on(t.agentId, t.childAgentId),
+    index('agent_calls_child_agent_id_idx').on(t.childAgentId),
+  ],
+);
+</script>
+<ol class="notes">
+  <li data-line="276">Deleting the <b>caller</b> deletes its call rows: they only describe the caller.</li>
+  <li data-line="279">Deleting the <b>child</b> is blocked while anyone calls it, the same rule tools already follow. The e2e test “an agent another agent calls cannot be deleted” checks the database refuses.</li>
+  <li data-line="280">The name the parent’s model sees.</li>
+  <li data-line="283">Added in S4 (migration 0007). Not part of S2.</li>
+  <li data-line="286">No two callables with the same name per agent (tools are checked against this in the validator).</li>
+  <li data-line="287">The same child can’t be mapped twice in one agent.</li>
+  <li data-line="288">Fast “who calls this agent?” for <code>callersOf()</code>.</li>
+</ol>
+</figure>
+
+<p><b>Why a table, when the revision snapshot already lists the calls?</b> It earns its place three ways:</p>
+<ol>
+  <li><b>The database protects it.</b> With JSON only, a child could be deleted and the parent would break at run time.</li>
+  <li><b>Reverse lookup.</b> The depth check walks <em>up</em>. Searching inside JSON snapshots for “who calls me” would be slow and awkward; this is an indexed join.</li>
+  <li><b>One query at run time.</b> The runtime loads the agent with its inputs, tools, calls, and each child with its inputs, in one Drizzle query. That’s everything needed for the Takes/Returns description.</li>
+</ol>
+
+<figure class="code" data-file="src/modules/agents/agents.repository.ts" data-start="147">
+<script type="text/x-code">
+    await exec.delete(agentCalls).where(eq(agentCalls.agentId, agent.id));
+    for (const c of d.agents) {
+      const child = await exec.query.agents.findFirst({ where: eq(agents.key, c.agent), columns: { id: true } });
+      if (!child) throw new Error(`agent ${c.agent} disappeared during save`);
+      await exec.insert(agentCalls).values({
+        agentId: agent.id,
+        childAgentId: child.id,
+        exposeAs: c.exposeAs,
+        descriptionOverride: c.descriptionOverride,
+        maxCalls: c.maxCalls,
+        surface: c.surface ?? null,
+      });
+    }
+</script>
+<ol class="notes">
+  <li data-line="147">Inside the same transaction as the new revision: delete the agent’s old call rows, insert the new ones. Inputs and tools work the same way, so a revision is never half-updated.</li>
+  <li data-line="149">The child’s id, by key. Validation already confirmed it exists; this throw only fires if it vanished mid-save.</li>
+  <li data-line="157"><code>surface</code>: S4.</li>
+</ol>
+</figure>
+<p>The revision snapshot also stores <code>agents: [...]</code>. <code>SNAPSHOT_FIELD_DEFAULTS</code> gained <code>agents: []</code>, so revisions saved before S2 still compare as “unchanged” (the same fix as the <code>delivery</code> bug found in S1).</p>
+
+<h3>The history: sub-runs</h3>
+<figure class="code" data-file="src/modules/database/schema.ts" data-start="322">
+<script type="text/x-code">
+    // Sub-runs (agent calls): the run whose model called this agent; depth 0 = called by an app.
+    parentRunId: bigint({ mode: 'number' }).references((): AnyPgColumn => agentRuns.id, { onDelete: 'set null' }),
+    depth: integer().notNull().default(0),
+</script>
+<ol class="notes">
+  <li data-line="323"><code>parent_run_id</code> points at another row in the <em>same</em> table: that’s what turns flat runs into a tree. <code>(): AnyPgColumn =&gt;</code> is a TypeScript detail: the table refers to itself while it’s still being defined, and the annotation gives TypeScript the type. <code>set null</code>: if a parent run were ever deleted (runs normally aren’t), the child’s history stays and just loses its link; cascading would silently delete it.</li>
+  <li data-line="324"><code>depth</code> is stored, not computed by walking parents, so “find all depth-3 runs” is a simple query. 0 = called by an app.</li>
+</ol>
+</figure>
+
+<p>Who writes what, for the live run 451:</p>
+<pre class="plain">parent run 451 (depth 0)
+  steps: GUARD, LLM_CALL, AGENT_CALL:MODEL(thread-summarizer), AGENT_CALL:MODEL(reply-suggester), LLM_CALL, VALIDATION
+         └──────────────────── one line per call: the PARENT's view ────────────────────┘
+  run 452 thread-summarizer (depth 1, parent 451)   ← the CHILD's full story
+     steps: TOOL_CALL:PREFETCH(get), GUARD, LLM_CALL, VALIDATION
+  run 453 reply-suggester  (depth 1, parent 451)
+     steps: TOOL_CALL:PREFETCH(get), GUARD, LLM_CALL, VALIDATION</pre>
+
+<figure class="code" data-file="src/modules/runtime/services/run-sinks.ts" data-start="52">
+<script type="text/x-code">
+  child(): RunSink {
+    return new DbRunSink(this.db); // its own run row; parent_run_id links the tree
+  }
+</script>
+<ol class="notes">
+  <li data-line="53">For real runs, a child sink is just a <b>new</b> <code>DbRunSink</code>. The child’s <code>execute()</code> then calls <code>sink.start({ …, parentRunId, depth })</code> (runtime line 148), so the child is a completely normal run with two link fields. No special “sub-run” code path in storage.</li>
+</ol>
+</figure>
+
+<div class="table-wrap"><table>
+  <tr><th></th><th><code>AGENT_CALL</code> step on the parent</th><th>Sub-run (child’s run row)</th></tr>
+  <tr><td>Answers</td><td>“the parent asked for X; did it work, how long, how big”</td><td>“everything the child did”</td></tr>
+  <tr><td>Exists when</td><td>always, even if the call was refused</td><td>only if the child actually started</td></tr>
+  <tr><td>Example of step only</td><td><code>AGENT_CALL(ARGS_INVALID)</code>: bad arguments, the child never ran</td><td>—</td></tr>
+</table></div>
+
+<div class="callout warn"><span class="t">Still no content, and don’t sum the tokens</span>Runs and steps store sizes, codes and timings, never the child’s prompt or output: the “metadata only” rule from v1. To see <em>what</em> a child answered, use an admin dry-run, or (since S3) the session transcript’s encrypted <code>agent_result</code> event. And tokens add up the tree: the parent’s 6481 prompt tokens already include 452’s 2104 and 453’s 2158. Adding parent and children counts the children twice.</div>
+
+<h3>Reading the tree: <code>GET /v1/runs/:id</code></h3>
+<figure class="code" data-file="src/modules/runtime/services/runs-query.service.ts" data-start="28">
+<script type="text/x-code">
+  private async withSubRuns(clientId: number, run: Awaited<ReturnType<RunsQueryService['load']>>[number], level: number): Promise<Record<string, unknown>> {
+    const { agentId: _a, clientId: _c, agent, steps, ...rest } = run;
+    // Depth is bounded at save time; the level guard only protects against inconsistent data.
+    const children = level < MAX_AGENT_CALL_DEPTH ? await this.load(clientId, eq(agentRuns.parentRunId, run.id)) : [];
+    return {
+      ...rest,
+      agent: agent.key,
+      steps: steps.map(({ id: _i, runId: _r, ...s }) => s),
+      subRuns: await Promise.all(children.map((c) => this.withSubRuns(clientId, c, level + 1))),
+    };
+  }
+</script>
+<ol class="notes">
+  <li data-line="29">Internal ids are dropped from the response.</li>
+  <li data-line="31">Recursive: find rows whose <code>parent_run_id</code> is this run’s id. <code>load()</code> <b>always filters by <code>clientId</code></b>, for children too, so a tree can’t leak into another app’s data. The <code>level</code> guard only protects against inconsistent data (depth is capped at save and run time). Children come back <code>orderBy id asc</code>: the order they <b>started</b>.</li>
+  <li data-line="35">Steps in <code>idx</code> order, without internal ids.</li>
+  <li data-line="36">Each child gets the same treatment. Cost: one query per run in the tree. A recursive SQL query could do it in one round trip, but it would be raw SQL, which the project forbids; with depth ≤ 3 it’s a handful of queries.</li>
+</ol>
+</figure>
+
+<h3>The live view: stream events</h3>
+<p>When the parent streams, the caller sees progress instead of a silent wait. The exact sequence the e2e test asserts (a streaming parent calling one child):</p>
+<pre class="plain">run.started
+text.delta      "Let me check that thread. "       ← the model talks before calling
+text.reset                                          ← withdrawn: that wasn't the answer
+agent.started   { callId, name: "summarize", agent: "&lt;app&gt;.s-child" }
+agent.finished  { callId, name, agent, status: "SUCCEEDED", runId: 123, ms }
+text.delta      "The thread says: "
+text.delta      "card charged."
+run.completed   { status: "SUCCEEDED", output: "The thread says: card charged." }</pre>
+
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="293">
+<script type="text/x-code">
+        if (res.toolCalls.length > 0 && streamedText) {
+          // Text written before calling tools/agents ("let me check…") isn't the answer: withdraw it.
+          emitter!.emit({ type: 'text.reset' });
+          streamedText = false;
+          filter = new ReasoningFilter();
+        }
+</script>
+<ol class="notes">
+  <li data-line="293">Models often write “Let me check that thread” and <em>then</em> ask for a call, in the same reply. Providers send text first and tool-call pieces at the end, so while text is arriving Vortex <b>can’t know yet</b> whether this round is the answer or a lead-in.</li>
+  <li data-line="295">Chosen option: stream it anyway; if the round ends in calls, tell the caller to discard what it showed. The same event already existed for validation retries (line 340).</li>
+  <li data-line="297">A fresh reasoning filter for the next round.</li>
+</ol>
+</figure>
+<div class="table-wrap"><table>
+  <tr><th>Option</th><th>Result</th></tr>
+  <tr><td>Hold back each round’s text until the round ends</td><td>No accidental text, but the final answer stops streaming: you only know a round is final when it ends, so it all arrives in one block.</td></tr>
+  <tr><td><b>Stream it; <code>text.reset</code> if the round ends in calls</b> (chosen)</td><td>The final answer streams word by word; a lead-in may flash briefly and is withdrawn. <code>run.completed.output</code> holds only the final answer. The backend chooses: drop withdrawn text or show it greyed as “thinking…”.</td></tr>
+</table></div>
+<ul>
+  <li><code>tool.started</code> / <code>tool.finished</code> (adds <code>ok</code>, <code>code</code>, <code>ms</code>) and <code>agent.started</code> / <code>agent.finished</code> (adds <code>status</code> and the child’s <code>runId</code>). <code>callId</code> pairs a start with its finish; with parallel calls they interleave.</li>
+  <li>A call refused before it starts (unknown name, call limit) emits <b>no</b> events. <code>ARGS_INVALID</code> emits <code>agent.started</code> then <code>agent.finished { status: FAILED, runId: null }</code>.</li>
+  <li><b>Only the top-level run’s calls are streamed.</b> The caller sees “summarizing…”, not the child’s own thread fetch. Details are in the tree.</li>
+  <li><b>D4 still applies</b>: these are Vortex’s events, so the browser never sees them. MailMole translates them into its own (e.g. a status line “Reading the thread…”).</li>
+</ul>
+
+<h3>The debugging view: dry-run traces</h3>
+<p><code>POST /v1/admin/agents/:key/dry-run</code> (admin key, non-production, nothing saved) returns the full trace <b>with content</b>. Sub-runs nest inside:</p>
+<figure class="code" data-file="src/modules/runtime/services/run-sinks.ts" data-start="76">
+<script type="text/x-code">
+  /** Sub-run traces nest under `subRuns`, in call order. */
+  child(agentKey: string): RunSink {
+    const sub = new TraceRunSink();
+    const list = (this.data.subRuns ??= []) as unknown[];
+    list.push({ agent: agentKey, steps: sub.steps, data: sub.data });
+    return sub;
+  }
+</script>
+<ol class="notes">
+  <li data-line="79"><code>??= []</code> forces a <b>list</b>. The tests caught a bug here: the first version used the generic <code>trace()</code> helper (line 84), which stores a single value as an object and only switches to a list from the second value, so one sub-run came back as an object.</li>
+  <li data-line="80">Pushes <em>references</em> to the child’s arrays, so they fill in as the child runs. <code>trace.data.subRuns[0].data.answers</code> shows exactly what the child’s model answered.</li>
+</ol>
+</figure>
+
+<h3>Everything in one place</h3>
+<div class="table-wrap"><table>
+  <tr><th>What</th><th>Stored in</th><th>Content?</th><th>Read via</th></tr>
+  <tr><td>Who may call whom</td><td><code>agent_calls</code> + revision snapshot</td><td>definition only</td><td><code>GET /v1/registry/agents/:key</code> (<code>agents</code>, <code>asCallable</code>)</td></tr>
+  <tr><td>Who called whom</td><td><code>agent_runs.parent_run_id</code>, <code>depth</code></td><td>no</td><td><code>GET /v1/runs/:id</code> → <code>subRuns</code></td></tr>
+  <tr><td>Each call, parent’s side</td><td><code>agent_run_steps</code> kind <code>AGENT_CALL</code></td><td>no (code, ms, bytes)</td><td>same, <code>steps</code></td></tr>
+  <tr><td>Live progress</td><td>not stored; stream events</td><td>names, statuses, ids</td><td>SSE on <code>POST /v1/runs</code></td></tr>
+  <tr><td>What the child said</td><td>dry-run trace; since S3, the session transcript (<code>agent_result</code>, encrypted)</td><td><b>yes</b></td><td>admin dry-run · <code>GET /v1/sessions/:id/events</code></td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2>Trade-offs and limits</h2>
+<ul>
+  <li><b>The budget can be exceeded by one call.</b> Tokens are known only after an LLM call finishes, so the last call pushes the total over (1840 vs 1500). Parallel children can each overshoot before either notices. A firm limit, not an exact one.</li>
+  <li><b>Parallel children share the budget.</b> One expensive child can starve its sibling. Intended: it’s the parent’s budget.</li>
+  <li><b>The graph walk queries once per agent visited</b>, and reading a tree is one query per run. Fine at depth ≤ 3; it would matter only for very wide trees.</li>
+  <li><b>Two saves at the same moment can race</b> past the save-time check. The runtime depth check keeps it safe, though the saved definitions would be slightly off.</li>
+  <li><b>Order in the tree means “started first”</b>, not “called first” (rows are ordered by id).</li>
+  <li><b>Grandchildren aren’t streamed.</b> On purpose, to keep the caller’s stream simple; the tree has the detail.</li>
+  <li><b>No record of a child’s answer in production runs.</b> Metadata only; S3 sessions added that for chats, encrypted and with retention.</li>
+  <li><b>Every agent call is a full LLM run.</b> Delegation costs latency and tokens; a tool is cheaper when no thinking is needed.</li>
+  <li><b>JSON-run cancellation gap</b> (found while explaining Part 2): fixed on 2026-11-22.</li>
+</ul>
+
+<h2>Related concepts</h2>
+<div class="table-wrap"><table>
+  <tr><th>Concept</th><th>How it relates to an agent call</th></tr>
+  <tr><td>Tool call (<a href="05-phase3-ondemand.html">chapter 05</a>)</td><td>Same model-facing shape and the same <code>runCall</code>; the target is HTTP instead of a run.</td></tr>
+  <tr><td>TOOL input (prefetch)</td><td>Decided by the <b>definition</b> and run before the model. An agent call is decided by the <b>model</b> during the loop.</td></tr>
+  <tr><td>Recursion with a base case</td><td><code>execute()</code> calls itself through <code>runAgentCall</code>; depth 3 (“offer no agent calls”) is the base case, and the cycle check makes sure the recursion is a tree.</td></tr>
+  <tr><td>Topological sort</td><td><code>callOrder</code> writes children before parents; it only exists because cycles were rejected first.</td></tr>
+  <tr><td>Cooperative cancellation (<code>AbortSignal</code>)</td><td>Nothing is killed; every await point that holds the signal checks it or passes it to <code>fetch</code>.</td></tr>
+  <tr><td>Supervisor / “agents as tools” (LangGraph, OpenAI Agents SDK)</td><td>The same pattern, in library code inside one app. Here it’s a platform feature configured as data.</td></tr>
+  <tr><td>Artifacts (<a href="11-s4-artifacts.html">chapter 11</a>)</td><td>A JSON child’s output can also be sent to the app’s UI with <code>surface</code>.</td></tr>
+</table></div>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>The model sees <code>summarize_thread</code> and <code>search_mail</code>. How does Vortex know which one is an agent?</summary><div>From the <code>offered</code> map built in Step A: <code>offered.get(name).kind</code> is <code>'agent'</code> or <code>'tool'</code>. The model’s side has no such marker: both are plain function specs in the same <code>toolSpecs</code> array.</div></details>
+<details class="check"><summary>Why does the parent never receive a failed child’s <code>fallbackOutput</code>?</summary><div>A fallback (“No summary.”) looks like real content and the model could repeat it as fact. An error such as <code>AGENT_INPUT_UNRESOLVED</code> tells it the call didn’t work, so it can say so to the user (as it did for restricted thread 151).</div></details>
+<details class="check"><summary>Saved: <code>top → boss</code>, <code>mid → leaf → deep</code>. You save <code>boss → mid</code>. Why is it rejected when everything below <code>boss</code> is only 3 calls?</summary><div>Because the check also walks <b>up</b>: <code>top</code> already calls <code>boss</code>, so the real chain is <code>top → boss → mid → leaf → deep</code> = 4 calls. <code>up()</code> finds <code>[top, boss]</code>, <code>down()</code> finds <code>[boss, mid, leaf, deep]</code>, and they’re joined without the duplicate <code>boss</code>.</div></details>
+<details class="check"><summary>A child has no <code>maxTotalTokens</code> (<code>null</code>). Can it spend without limit?</summary><div>No. Its <code>TokenBudget</code> points at the parent’s; <code>exceeded()</code> asks the parent too, and <code>add()</code> charges the parent. The top-level agent’s cap covers the whole tree.</div></details>
+<details class="check"><summary>The parent has 5 s left and calls a child whose timeout is 25 s. How long can the child run, and why does that work everywhere below it?</summary><div>5 s: <code>Math.min(started + 25000, parent.deadline)</code>. Because the deadline is an absolute timestamp, the LLM gateway and tool executor compute “time left” from it without knowing who called them.</div></details>
+<details class="check"><summary>Run 451 reports 6481 prompt tokens; its sub-runs report 2104 and 2158. What did the request cost?</summary><div>6481. <code>runAgentCall</code> adds each child’s usage into the parent’s, so the parent’s number is already the total. Adding the children again counts them twice.</div></details>
+
+<h2>Decisions</h2>
+<div class="table-wrap"><table>
+  <tr><th>Decision</th><th>Who · when</th><th>Why</th></tr>
+  <tr><td>Agents call agents <b>like tools</b>: USER inputs become arguments, validated output is the result, the child is a sub-run through the same runtime</td><td>You, plan review S2/S3 · 2026-11-21</td><td>Fits the existing model loop exactly; no second runtime</td></tr>
+  <tr><td>The description is the <b>capability contract</b> (required, 20–1000 chars) + generated Takes/Returns</td><td>You (S11) · 2026-11-21</td><td>The calling model must know what an agent does, what to pass and what comes back</td></tr>
+  <tr><td><b>D3</b>: children must be TASK agents, depth ≤ 3, no cycles; chat-calls-chat later if needed</td><td>You · 2026-11-21</td><td>Bounded cost and latency; no recursion surprises</td></tr>
+  <tr><td>TASK agents <b>may</b> call agents (plan said they couldn’t)</td><td>Changed while building S2 · 2026-11-21; plan updated</td><td>Otherwise depth &gt; 1 was impossible</td></tr>
+  <tr><td>The parent gets an <b>error, never the child’s fallback</b></td><td>While building S2 (the plan text allowed the fallback); explained in Part 1</td><td>A fallback reads like fact</td></tr>
+  <tr><td>Depth counts callers <b>above</b> the saved agent; checked again at run time</td><td>While building S2</td><td>Saving one agent can deepen someone else’s chain; concurrent saves can race</td></tr>
+  <tr><td>Stream lead-in text, withdraw with <code>text.reset</code></td><td>While building S2</td><td>Keeps the final answer streaming word by word</td></tr>
+  <tr><td>Don’t adopt LangGraph; maybe a <code>WORKFLOW</code> kind later</td><td>Your question, answered · 2026-11-21</td><td>Different layer; nothing in the mailbox chat needs fixed workflows</td></tr>
+  <tr><td>Plain JSON runs cancel on disconnect too</td><td>Found while explaining Part 2; fixed 2026-11-22</td><td>Same guarantee for both delivery modes</td></tr>
+</table></div>
+
+<h2>Where to read more</h2>
+<ul>
+  <li><a href="../../plans/stream-agents.md">plans/stream-agents.md</a> § Agent calls (sub-runs), § Save-time rules, § S2 (live notes) and § Decisions (D3)</li>
+  <li><a href="../api.md">docs/api.md</a>: agent calls, <code>asCallable</code>, stream events, run tree</li>
+  <li><a href="../database.md">docs/database.md</a>: <code>agent_calls</code>, <code>parent_run_id</code>, <code>depth</code></li>
+  <li><a href="../../drizzle/0005_agent_calls.sql">drizzle/0005_agent_calls.sql</a> · <a href="../../src/modules/agents/definition/call-graph.ts">call-graph.ts</a> · <a href="../../src/modules/agents/definition/capability.ts">capability.ts</a> · <a href="../../src/modules/runtime/services/token-budget.ts">token-budget.ts</a> · <a href="../../src/modules/runtime/services/runtime.service.ts">runtime.service.ts</a> (<code>runAgentCall</code>)</li>
+  <li><a href="../../__tests__/runs.e2e-spec.ts">__tests__/runs.e2e-spec.ts</a> (“agent calls (sub-runs)”, and the streaming test with <code>s-child</code>) · <a href="../../src/modules/agents/__tests__/agent-validator.spec.ts">agent-validator.spec.ts</a> (cycle and depth unit tests)</li>
+  <li>Chapters: <a href="07-stream-plan.html">07 the stream-agents plan</a> · <a href="08-s1-streaming.html">08 S1 streaming</a> · <a href="10-s3-sessions.html">10 S3 sessions</a> · <a href="11-s4-artifacts.html">11 S4 artifacts</a></li>
+</ul>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

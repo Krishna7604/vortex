@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stream Agents Plan · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<body data-chapter="07-stream-plan">
+<main class="content">
+
+<div class="eyebrow">Chapter 07 · Stream agents · The plan</div>
+<h1>The stream-agents plan</h1>
+<p class="lede">You asked for a single mailbox chat with mail cards on the right, sessions kept in Vortex, streamed answers, and agents that call other agents “like a tool call”, all configurable. This chapter is the design that came out of it: one agent model, a few new dimensions, four decisions, and a five-step roadmap.</p>
+<div class="meta">
+  <span class="chip good">Agreed 2026-11-21</span>
+  <span class="chip">D1 revised · D2, D3 yes · D4 stricter</span>
+  <span class="chip">S1–S4 built since · S5 next</span>
+  <span class="chip accent">plans/stream-agents.md</span>
+</div>
+
+<div class="ask">
+  <p>“…it should be single chat like thing, there wont be any making filter and showing, the future expectation of that ai mailbox lets say if i ask last 5 message of perticular contact it should return those emails in the right side each will openable in sidepanel, and so i can make actions in that, and that should be session based with chat interface, and one more thing those sessions and chat history will needs to be stored in the vortex , and should return the streamable as well … these stream agent are some things those can able to interact with task agent and can spawn multiple task agent of specfic work … this should be in such a way like how agent using toolcall in the same way it can be agent call … i am expecting every thing can be configurable in future…”</p>
+  <p>“make sure that each agent will have description that will tell what that perticular can do . so that if any agent is linked then calling agent knows what this agent can do after all, like tool call, and regrading session each session entire chat history it need to be stored, even it called another agent that also can be recorded in that and the respective agent response as well,”</p>
+  <p>“d2 , d3 yes<br>d4 no, browser should not know it is from vortex backend need to call vortex”</p>
+  <p class="small muted" style="font-style:normal">Three messages on 2026-11-21, right after mailbox chat was going to move as a simple intent agent (<a href="06-mailmole-migration.html">chapter 06</a>). The order you set: this architecture → MailMole’s AI mailbox on it → another integration → the Vortex frontend.</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was decided</h2>
+<div class="built">
+  <div><b>One agent model, two kinds</b><p><code>TASK | CHAT</code> are presets over independent settings, not two systems. One table, one validator, one runtime.</p></div>
+  <div><b>Agent calls</b><p>A child agent is offered to the model exactly like a tool. It runs as a <strong>sub-run</strong> through the same runtime: depth ≤ 3, no cycles, shared budget and deadline.</p></div>
+  <div><b>Streaming</b><p><code>delivery: response | stream</code>. Text streams while the answer is written; while tools/agents run, the stream carries progress events.</p></div>
+  <div><b>Sessions: the full transcript</b><p>Every message, tool call, agent call and the called agent’s answer, in order, encrypted, with retention and purge.</p></div>
+  <div><b>Artifacts</b><p>A call result marked <code>surface</code> goes straight to the UI as typed data (cards), so the model never re-types email lists.</p></div>
+  <div><b>Descriptions as contracts</b><p>Every agent must say what it can do. A calling model reads it, plus a generated “Takes / Returns” line.</p></div>
+</div>
+<div class="stats">
+  <div class="stat"><b>6</b><span>new dimensions on one agent shape</span></div>
+  <div class="stat"><b>4</b><span>decisions (D1–D4) put to you</span></div>
+  <div class="stat"><b>5</b><span>build steps, S1–S5</span></div>
+  <div class="stat"><b>0</b><span>lines of code when this was agreed</span></div>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 1</span>The problem: what the request really asks for</h2>
+<p>Until now every Vortex agent was a <b>task</b>: inputs in, one model loop, one output, no memory. Your message describes something different in five ways at once. Read as engineering requirements:</p>
+<div class="table-wrap"><table>
+  <tr><th>You said</th><th>What it requires</th><th>Verdict in the plan</th></tr>
+  <tr><td>“2 type of agents, task agents and stream agent”</td><td>A conversational agent next to task agents</td><td>✅ but as one model with a <code>kind</code>, not a second runtime</td></tr>
+  <tr><td>“like how agent using toolcall … it can be agent call”</td><td>A model can invoke another agent and read its result</td><td>✅ fits exactly: a child agent becomes a callable in the existing tool loop</td></tr>
+  <tr><td>“can spawn multiple task agent”</td><td>Parallel sub-runs</td><td>✅ parallel tool calls in one step already worked; same path</td></tr>
+  <tr><td>“should return the streamable”</td><td>Token streaming from model to app</td><td>✅ with one rule: never fall back to another provider after the first streamed byte</td></tr>
+  <tr><td>“return those emails in the right side each will openable”</td><td>Structured results the UI can render and open</td><td>⚠️ a new concept: <b>artifacts</b></td></tr>
+  <tr><td>“so i can make actions in that”</td><td>Open, mark read, reply</td><td>✅ but in MailMole, not Vortex: “Vortex never writes product data” still holds</td></tr>
+  <tr><td>“sessions and chat history … stored in the vortex”</td><td>Vortex stores conversation content</td><td>⚠️ a deliberate exception to “no content stored” (D1)</td></tr>
+  <tr><td>“every thing should can be configure able”</td><td>Composition as data, for a future visual editor</td><td>✅ for composition; capabilities (tools, renderers) stay code</td></tr>
+  <tr><td>(not mentioned)</td><td>Concurrency, cancellation, cost</td><td>⚠️ one active turn per session; disconnect aborts everything; budget includes sub-runs</td></tr>
+</table></div>
+
+<h2><span class="part">Part 1</span>The mental model: one agent, more dimensions</h2>
+<p>The tempting design is a second kind of thing called “stream agent” with its own table and runtime. The plan rejects that (D2): every difference you described is a <b>setting</b>, and the settings are independent. A task agent can stream (the thread summary). A task agent can call agents (an orchestrator). Only memory is chat-only.</p>
+<figure class="code" data-file="plans/stream-agents.md" data-start="40" data-lang="text">
+<script type="text/x-code">
+Agent (one table, one validator, one runtime)
+ ├─ description WHAT IT CAN DO: its capability contract, read by any agent that calls it
+ ├─ kind        TASK | CHAT                                   (preset)
+ ├─ inputs      USER | DEFAULT | SYSTEM | TOOL                (as today)
+ ├─ callables   ─┬─ tools   (agent_tools, as today)
+ │               └─ agents  (agent_calls: NEW)               "agent call" = tool call to another agent
+ ├─ output      TEXT | JSON                                    (as today)
+ ├─ delivery    response | stream                              (NEW: how the caller receives it)
+ ├─ memory      none | session { maxTurns, maxTokens, retentionDays }   (NEW: CHAT only)
+ └─ surface     per callable: emit its result as an artifact   (NEW)
+</script>
+<ol class="notes">
+  <li data-line="41"><b>Added after your follow-up.</b> Required for every agent: it’s what another agent’s model reads to decide when to call this one.</li>
+  <li data-line="42">A <b>preset</b>: <code>CHAT</code> implies a session, memory and TEXT output. The visual editor will show one shape with some fields enabled.</li>
+  <li data-line="43">Unchanged: where each input comes from (the caller, a default, the system clock, or a tool).</li>
+  <li data-line="45">The new callable kind. To the model, <code>summarize_thread</code> looks exactly like <code>find_messages</code>.</li>
+  <li data-line="47">How the <b>caller</b> receives the answer. Independent of kind.</li>
+  <li data-line="48">Which earlier turns the model sees, and how long the transcript is kept.</li>
+  <li data-line="49">Per callable mapping, not per tool: the same tool can show cards in a chat and stay invisible in a background agent.</li>
+</ol>
+</figure>
+<div class="table-wrap"><table>
+  <tr><th></th><th>TASK (what existed)</th><th>CHAT (new)</th></tr>
+  <tr><td>Invoked by</td><td><code>POST /v1/runs</code></td><td><code>POST /v1/sessions/:id/messages</code></td></tr>
+  <tr><td>State</td><td>none</td><td>session: the transcript</td></tr>
+  <tr><td>Delivery</td><td>response (stream optional, e.g. thread summary)</td><td>stream (response optional)</td></tr>
+  <tr><td>Callables</td><td>tools (+ agents)</td><td>tools + agents (TASK agents only)</td></tr>
+  <tr><td>Output</td><td>TEXT / JSON per schema</td><td>TEXT (assistant message) + artifacts</td></tr>
+  <tr><td>Typical use</td><td>label, summarize, draft, brief</td><td>AI mailbox chat, assistants</td></tr>
+</table></div>
+
+<h3>Try it: which definitions save?</h3>
+<p class="small muted">The save-time rules for these dimensions, as Vortex enforces them <b>today</b> (agent DTO + <code>AgentValidatorService</code>; messages copied from the code). Toggle the settings.</p>
+<div class="card" id="def-lab">
+  <label class="small" for="d-desc"><b>description</b></label>
+  <input id="d-desc" class="search" spellcheck="false" style="margin:4px 0 12px" value="Summarize one email thread (its latest 15 messages) in 3-6 bullet lines with message citations.">
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
+    <label class="small"><b>kind</b><br><select id="d-kind"><option>TASK</option><option>CHAT</option></select></label>
+    <label class="small"><b>outputMode</b><br><select id="d-out"><option>TEXT</option><option>JSON</option></select></label>
+    <label class="small"><b>delivery</b><br><select id="d-del"><option>stream</option><option>response</option></select></label>
+    <label class="small"><b>memory</b><br><select id="d-mem"><option value="">(none)</option><option value="m">{ maxTurns: 20 }</option></select></label>
+    <label class="small"><b>another agent calls this one</b><br><input id="d-called" type="checkbox" checked></label>
+  </div>
+  <div id="d-out-box" style="margin-top:12px"></div>
+</div>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const e = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  function run() {
+    const d = { desc: $('d-desc').value.trim(), kind: $('d-kind').value, out: $('d-out').value, del: $('d-del').value, mem: $('d-mem').value, called: $('d-called').checked };
+    const p = [];
+    if (d.desc.length < 20) p.push('description: describe what the agent does (at least 20 characters): calling agents read it');
+    if (d.desc.length > 1000) p.push('description: at most 1000 characters');
+    if (d.del === 'stream' && d.out !== 'TEXT') p.push('delivery: "stream" needs outputMode TEXT');
+    if (d.kind === 'CHAT') {
+      if (d.out !== 'TEXT') p.push('outputMode: CHAT agents answer in text (outputMode TEXT)');
+      if (d.called) p.push('kind: CHAT agents can\'t be called by other agents, and mailmole.parent calls this one');
+    } else if (d.mem) p.push('memory: only CHAT agents have memory');
+    const out = [];
+    if (p.length) out.push('<div class="callout bad"><span class="t">422 at save</span>' + p.map((x) => '<code>' + e(x) + '</code>').join('<br>') + '</div>');
+    else {
+      out.push('<div class="callout good"><span class="t">Saves</span>' +
+        (d.kind === 'TASK' ? 'Run it with <code>POST /v1/runs</code>' + (d.del === 'stream' ? ' (JSON, or SSE with <code>Accept: text/event-stream</code>).' : ' (JSON only; SSE → <code>406 STREAM_NOT_SUPPORTED</code>).')
+          : 'Talk to it in a session: <code>POST /v1/sessions/:id/messages</code>' + (d.del === 'stream' ? ' (JSON or SSE).' : ' (JSON only).') + (d.mem ? '' : ' Memory defaults: 20 turns / 12000 tokens / 30 days.')) + '</div>');
+      if (d.kind === 'TASK' && d.called) out.push('<p class="small"><b>What a calling model sees</b> (via <code>agentCallDescription</code>):</p><pre class="plain">' + e(d.desc + '\nTakes: threadId: integer. Returns: ' + (d.out === 'TEXT' ? 'text' : 'JSON { summary: string }') + '.') + '</pre>');
+    }
+    $('d-out-box').innerHTML = out.join('');
+  }
+  ['d-desc', 'd-kind', 'd-out', 'd-del', 'd-mem', 'd-called'].forEach((id) => { $(id).addEventListener('input', run); $(id).addEventListener('change', run); });
+  run();
+})();
+</script>
+<p class="small muted">Simplified: the real validator also checks the model provider, encryption key for CHAT, tools, inputs, cycles and depth. The <code>Takes</code> line here assumes one <code>threadId</code> input.</p>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 2</span>Agent calls: “like a tool call”</h2>
+<p>The insight that makes this cheap: the model loop already knows how to offer callables, receive calls (possibly several in parallel), run them, and feed results back. An agent only needs to <b>look like a tool</b> to the model:</p>
+<div class="table-wrap"><table>
+  <tr><th>Tool spec field</th><th>For a tool</th><th>For an agent</th></tr>
+  <tr><td><code>name</code></td><td>the mapping’s <code>exposeAs</code></td><td>the mapping’s <code>exposeAs</code> (e.g. <code>summarize_thread</code>)</td></tr>
+  <tr><td><code>description</code></td><td>the tool’s description</td><td>the child’s <code>description</code> + a generated “Takes / Returns” line</td></tr>
+  <tr><td><code>parameters</code></td><td>the tool’s <code>argsSchema</code></td><td>a JSON Schema built from the child’s <b>USER inputs</b></td></tr>
+  <tr><td>result</td><td>the tool’s validated result</td><td>the child run’s validated output (or its fallback + status)</td></tr>
+</table></div>
+<p>Behind the name, the child runs as a <b>sub-run</b>: the same <code>execute()</code>, its own run row with <code>parent_run_id</code> and <code>depth</code>, the parent’s subject, the <b>remaining</b> deadline, and a token budget chained to the parent’s. Save time rejects cycles and depth over 3.</p>
+
+<h3>Your follow-up: every agent says what it can do</h3>
+<p>Without a description, linking agent B to agent A means writing extra prompt text in A explaining B. With it, linking needs no prompt work: the description is B’s <b>capability contract</b>. This is how it was built in S2 (the plan’s example wrote <code>threadId (integer)</code>; the code renders <code>threadId: integer</code>):</p>
+<figure class="code" data-file="src/modules/agents/definition/capability.ts" data-start="22">
+<script type="text/x-code">
+/** Only USER inputs are supplied by a caller; everything else the child resolves itself. */
+const callerInputs = (inputs: CallableInput[]) => inputs.filter((i) => i.source === 'USER');
+
+/** JSON Schema of the call's arguments: one property per USER input of the child. */
+export function agentCallParameters(agent: Pick<CallableAgent, 'inputs'>): Schema {
+  const inputs = callerInputs(agent.inputs);
+  return {
+    type: 'object',
+    properties: Object.fromEntries(inputs.map((i) => [i.name, i.description ? { ...i.schema, description: i.description } : i.schema])),
+    required: inputs.filter((i) => i.required).map((i) => i.name),
+    additionalProperties: false,
+  };
+}
+
+/** e.g. 'Takes: threadId: integer, tone?: one of "formal" | "casual". Returns: text.' */
+export function capabilityLine(agent: CallableAgent): string {
+  const inputs = callerInputs(agent.inputs);
+  const takes = inputs.length ? inputs.map((i) => `${i.name}${i.required ? '' : '?'}: ${describeShape(i.schema)}`).join(', ') : 'nothing';
+  const returns = agent.outputMode === 'TEXT' || !agent.outputSchema ? 'text' : `JSON ${describeShape(agent.outputSchema)}`;
+  return `Takes: ${takes}. Returns: ${returns}.`;
+}
+
+/** The description the calling model reads: the contract (or the mapping's override) + the shape line. */
+export function agentCallDescription(agent: CallableAgent, override: string | null = null): string {
+  return `${override ?? agent.description}\n${capabilityLine(agent)}`;
+}
+</script>
+<ol class="notes">
+  <li data-line="23">Only USER inputs are the caller’s business. DEFAULT, SYSTEM and TOOL inputs the child resolves itself (the summarizer fetches its own thread).</li>
+  <li data-line="30">Input descriptions travel too, so the model knows what each argument means.</li>
+  <li data-line="32"><code>additionalProperties: false</code>: the model can’t invent arguments.</li>
+  <li data-line="39">The generated half of the contract, e.g. <code>Takes: threadId: integer. Returns: text.</code> Optional inputs get a <code>?</code>.</li>
+  <li data-line="40">A JSON child’s output schema is rendered compactly (<code>JSON { options: string[] (max 3) }</code>), so the parent knows what it will get back.</li>
+  <li data-line="46">A mapping may override the human half (<code>descriptionOverride</code>) when one agent should be presented differently in a particular parent; the shape line is always appended.</li>
+</ol>
+</figure>
+<figure class="code" data-title="src/modules/agents/dto/agent.dto.ts:61, as of S4 (2026-11-24). S5 later added .meta() descriptions to these fields; the rules are unchanged (see chapter 12)" data-start="61">
+<script type="text/x-code">
+export const agentBody = z
+  .object({
+    /** What this agent can do. Calling agents' models read it to decide when to call it (like a tool description). */
+    description: z.string().trim().min(20, 'describe what the agent does (at least 20 characters): calling agents read it').max(1000),
+    instructions: z.string().trim().min(1).max(20_000),
+    /** TASK: inputs → one output (POST /v1/runs). CHAT: a session-based conversation (POST /v1/sessions/:id/messages). */
+    kind: z.enum(['TASK', 'CHAT']).default('TASK'),
+    /** CHAT only: earlier turns the model sees (newest first, until either cap) and transcript retention. */
+    memory: z
+      .object({
+        maxTurns: z.number().int().min(1).max(50).optional(),
+        maxTokens: z.number().int().min(1_000).max(100_000).optional(),
+        retentionDays: z.number().int().min(1).max(365).optional(),
+      })
+      .strict()
+      .optional(),
+    outputMode: z.enum(['JSON', 'TEXT']),
+    /** 'stream': callers may receive the answer as SSE events (TEXT agents). */
+    delivery: z.enum(['response', 'stream']).default('response'),
+</script>
+<ol class="notes">
+  <li data-line="64">The rule from your message, enforced at the boundary: required, 20 to 1000 characters, with an error that says <i>why</i>.</li>
+  <li data-line="67">The kind, defaulting to TASK so every existing definition stays valid (S3).</li>
+  <li data-line="69">CHAT only; the limits are the plan’s (turns 1–50, tokens 1k–100k, retention 1–365 days).</li>
+  <li data-line="79"><code>delivery</code>, defaulting to <code>response</code> (S1).</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 2</span>Streaming, sessions, artifacts (in one page each)</h2>
+<div class="tabs">
+<section data-tab="Streaming">
+  <p>The final answer streams as text. While tools or sub-agents run there is no answer text yet, so the stream carries <b>progress events</b> (<code>tool.started</code>, <code>agent.finished</code>…) instead. TASK agents can stream too, which gives the thread summary its live typing back.</p>
+  <p>One gateway rule from the review: <b>never fall back to another provider after the first streamed byte</b>, or the user sees half of two answers.</p>
+  <p>The plan’s event table named <code>turn.started</code> / <code>turn.completed</code>. When built, plain runs got <code>run.started</code> / <code>run.completed</code>, sessions kept the <code>turn.*</code> names, and <code>text.reset</code> was added. Details: <a href="08-s1-streaming.html">chapter 08</a>.</p>
+</section>
+<section data-tab="Sessions">
+  <p>A session belongs to <b>(client, subject, agent)</b>. A turn: lock the session → append <code>user_message</code> → load memory → run → append every call and result <b>as it happens</b> → append <code>assistant_message</code> → unlock. One active turn per session (a second POST gets <code>409</code>). Disconnect cancels the turn everywhere.</p>
+  <p>After your follow-up, the session records <b>everything</b>, including each called agent’s answer. The example given back to you:</p>
+  <pre class="plain">turn 3
+ ├─ user_message       "summarize the second one"
+ ├─ agent_call         summarize_thread {threadId: 881}  → sub-run 120
+ ├─ agent_result       "- Ravi asks for the invoice by Friday [1] …"   ← the called agent's response
+ ├─ assistant_message  "Ravi needs the invoice by Friday. Want me to draft a reply?"
+turn 4
+ ├─ user_message       "yes"
+ ├─ agent_call         draft_reply {threadId: 881}
+ ├─ agent_result       "Hi Ravi, I'll send it by Thursday…"
+ ├─ artifact           mailmole.draft
+ └─ assistant_message  "Here's a draft."</pre>
+  <p>Memory replays recent turns as real chat turns <b>including</b> earlier calls and results; that’s what lets “the second one” resolve to a thread id. A child’s <i>internal</i> steps stay in its run tree; the session records what it <b>answered</b>. Built in S3: <a href="10-s3-sessions.html">chapter 10</a>.</p>
+</section>
+<section data-tab="Artifacts">
+  <p>“Return the emails on the right side, openable.” If the model re-types an email list it costs tokens and can invent emails. Instead a mapping can declare <code>surface: { kind: "mailmole.messages", idPath: "$.messages[*].threadId" }</code>: the validated result goes straight to the client as typed data, the client renders cards from its own <code>kind → component</code> map and opens them through its own API, and the model only writes the prose around them.</p>
+  <p>Actions on the cards (open, mark read, reply) stay MailMole UI → MailMole API. The agent may <i>propose</i> (a draft as an artifact); the user acts. Built in S4: <a href="11-s4-artifacts.html">chapter 11</a>.</p>
+</section>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 3</span>The planned MailMole mailbox, step by step</h2>
+<p>The plan closes with your example running on the new pieces. This is the definition it sketched:</p>
+<figure class="code" data-file="plans/stream-agents.md" data-start="221" data-lang="json">
+<script type="text/x-code">
+{
+  "key": "mailmole.mailbox-assistant",
+  "kind": "CHAT",
+  "delivery": "stream",
+  "memory": { "maxTurns": 20, "maxTokens": 12000, "retentionDays": 30 },
+  "instructions": "You help the user with their email. Find mail with find_messages; when you show mail, the user sees it as cards on the right, so don't re-list every field. Use summarize_thread / draft_reply when asked. Today is {{input.today}}.",
+  "outputMode": "TEXT",
+  "inputs": [{ "name": "today", "source": "SYSTEM", "systemKey": "now", "schema": { "type": "string" } }],
+  "tools": [
+    { "tool": "mailmole.messages.search", "exposeAs": "find_messages", "maxCalls": 4,
+      "surface": { "kind": "mailmole.messages", "idPath": "$.messages[*].threadId" } }
+  ],
+  "agents": [
+    { "agent": "mailmole.thread-summarizer", "exposeAs": "summarize_thread", "maxCalls": 3 },
+    { "agent": "mailmole.reply-generator", "exposeAs": "draft_reply", "maxCalls": 2,
+      "surface": { "kind": "mailmole.draft" } }
+  ]
+}
+</script>
+<ol class="notes">
+  <li data-line="223">A CHAT agent: invoked through sessions, never <code>POST /v1/runs</code>.</li>
+  <li data-line="225">How much history the model sees (20 turns, capped at 12k tokens) and how long the transcript lives (30 days).</li>
+  <li data-line="226">The prompt tells the model the user <b>sees</b> the cards, so it shouldn’t re-list them. That sentence is what makes artifacts save tokens.</li>
+  <li data-line="228">A SYSTEM input: Vortex fills it with the current time; nobody can spoof it.</li>
+  <li data-line="230">A new MailMole tool (not built yet). Its results become <code>mailmole.messages</code> cards, with thread ids kept in the transcript.</li>
+  <li data-line="234">The existing summarizer task agent, now callable. No changes to it: its description and inputs are its contract.</li>
+  <li data-line="235"><b>This line would fail today.</b> S4 decided only JSON agents can be surfaced (a TEXT answer has no shape to draw a card from), and <code>reply-generator</code> is TEXT. Surfacing a draft will need a JSON drafting agent, e.g. returning <code>{ draftId, body }</code>.</li>
+</ol>
+</figure>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Turn 1: “Last 5 messages from Ravi”",
+  "subtitle": "The plan’s sketch, drawn with the event names that were actually built",
+  "intro": "Planned, not yet running end to end: the MailMole side (`messages.search` tool, chat route, cards UI) is the step after S5. Every Vortex piece used here exists since S1–S4. Press **Next**.",
+  "lanes": [
+    {"id": "ui", "label": "Browser", "sub": "new AI mailbox"},
+    {"id": "app", "label": "MailMole", "sub": "backend"},
+    {"id": "vx", "label": "Vortex", "sub": "session + runtime"},
+    {"id": "llm", "label": "Model", "sub": "gateway"},
+    {"id": "tool", "label": "MailMole tools", "sub": "signed routes"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "user message", "title": "The browser talks only to MailMole", "note": "D4: the browser can’t tell Vortex exists. MailMole may keep its own conversation id and map it to the Vortex session id.", "payload": {"text": "last 5 messages from Ravi"}},
+    {"from": "app", "to": "vx", "label": "POST /v1/sessions/:id/messages", "title": "A streamed turn", "note": "`Accept: text/event-stream`, the run key server-side.", "payload": {"content": "last 5 messages from Ravi"}},
+    {"from": "vx", "to": "vx", "label": "lock · user_message · memory", "title": "Turn starts", "note": "Session locked (a second message now → 409). `user_message` appended, encrypted. Memory: nothing yet, it’s the first turn."},
+    {"from": "vx", "to": "app", "label": "turn.started", "kind": "event", "title": "turn.started"},
+    {"from": "vx", "to": "llm", "label": "prompt + 3 callables", "title": "What the model is offered", "note": "`find_messages` (tool), `summarize_thread` and `draft_reply` (agents). For agents, the description is the contract plus the generated shape line.", "payload": {"name": "summarize_thread", "description": "Summarize one email thread (its latest 15 messages) in 3-6 bullet lines with message citations.\nTakes: threadId: integer. Returns: text.", "parameters": {"type": "object", "properties": {"threadId": {"type": "integer", "minimum": 1}}, "required": ["threadId"], "additionalProperties": false}}},
+    {"from": "llm", "to": "vx", "label": "call find_messages", "kind": "return", "title": "The model chooses the tool", "payload": {"name": "find_messages", "args": {"from": "ravi", "limit": 5}}},
+    {"from": "vx", "to": "app", "label": "tool.started", "kind": "event", "title": "Progress, not text", "note": "MailMole can show “Searching…” in its own words."},
+    {"from": "vx", "to": "tool", "label": "signed POST messages.search", "title": "MailMole’s new tool", "note": "HMAC-signed, `X-Vortex-Subject: user:7`. MailMole applies its own rules (restricted contacts) inside the tool."},
+    {"from": "tool", "to": "vx", "label": "{ messages[5] }", "kind": "return", "title": "Validated against resultSchema", "payload": {"messages": [{"threadId": 881, "subject": "Q3 invoice"}, {"threadId": 874, "subject": "Contract draft"}, "…3 more"]}},
+    {"from": "vx", "to": "app", "label": "tool.finished · artifact", "kind": "event", "tone": "good", "title": "The cards arrive before the prose", "payload": {"type": "artifact", "kind": "mailmole.messages", "name": "find_messages", "ids": [881, 874, 860, 851, 840], "data": {"messages": ["…5 items…"]}}},
+    {"from": "app", "to": "ui", "label": "cards (MailMole format)", "kind": "event", "tone": "good", "title": "5 cards on the right", "note": "Each opens in the side panel via MailMole’s own API; actions stay in MailMole."},
+    {"from": "vx", "to": "vx", "label": "tool_call · tool_result · artifact", "title": "Recorded as it happens", "note": "Encrypted transcript events, in order. A crash mid-turn still leaves this record."},
+    {"from": "vx", "to": "llm", "label": "result (capped)", "title": "The model sees the result too", "note": "It needs it to write a useful sentence, and memory will need it next turn."},
+    {"from": "llm", "to": "vx", "label": "one sentence", "kind": "return", "title": "Prose only"},
+    {"from": "vx", "to": "app", "label": "text.delta …", "kind": "event", "title": "Streams in", "payload": {"type": "text.delta", "text": "Here are Ravi’s last 5. The invoice one is waiting on you."}},
+    {"from": "app", "to": "ui", "label": "text", "kind": "event", "title": "Typed next to the cards"},
+    {"from": "vx", "to": "app", "label": "turn.completed", "kind": "event", "title": "Recorded, unlocked", "note": "`assistant_message` appended, lock released; the user can send the next message at once."}
+  ]
+}
+</script>
+</div>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Turn 2: “Summarize the second one”",
+  "subtitle": "Memory resolves “the second one”; an agent call runs the existing summarizer as a sub-run",
+  "intro": "The model has no idea which thread “the second one” is, unless memory gives it turn 1’s tool call and result. Then it calls an **agent** the same way it called a tool.",
+  "lanes": [
+    {"id": "ui", "label": "Browser"},
+    {"id": "app", "label": "MailMole", "sub": "backend"},
+    {"id": "vx", "label": "Vortex", "sub": "session + runtime"},
+    {"id": "llm", "label": "Model", "sub": "parent"},
+    {"id": "child", "label": "thread-summarizer", "sub": "sub-run, depth 1"},
+    {"id": "tool", "label": "MailMole tools"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "“summarize the second one”", "title": "Follow-up"},
+    {"from": "app", "to": "vx", "label": "POST /sessions/:id/messages", "title": "Same session"},
+    {"from": "vx", "to": "vx", "label": "memory: replay turn 1", "title": "Earlier turns as real chat turns", "note": "user → assistant(tool call `find_messages`) → tool(result with 5 threads) → assistant(sentence) → user(new message). The model can now see that the second thread is 874."},
+    {"from": "vx", "to": "llm", "label": "history + new message", "title": "Model called"},
+    {"from": "llm", "to": "vx", "label": "call summarize_thread", "kind": "return", "title": "An agent call", "payload": {"name": "summarize_thread", "args": {"threadId": 874}}},
+    {"from": "vx", "to": "app", "label": "agent.started", "kind": "event", "title": "Progress event"},
+    {"from": "vx", "to": "child", "label": "execute(child)", "title": "Sub-run", "note": "Same runtime. Own run row with `parent_run_id`, `depth: 1`; parent’s subject; the **remaining** deadline; tokens count against the parent’s budget too."},
+    {"from": "child", "to": "tool", "label": "signed threads.get", "title": "The child resolves its own TOOL input", "note": "The parent passed only `threadId`; the child fetches the thread itself, with the restricted-contact check."},
+    {"from": "tool", "to": "child", "label": "thread", "kind": "return", "title": "Thread data"},
+    {"from": "child", "to": "child", "label": "guard · model · validate", "title": "Internal steps stay in its run tree", "note": "The session doesn’t record these; `GET /v1/runs/:id` shows them as `subRuns`."},
+    {"from": "child", "to": "vx", "label": "validated text", "kind": "return", "title": "The child’s answer", "payload": "- Ravi sent the contract draft for review [1]\n- He asks for comments by Monday [2]"},
+    {"from": "vx", "to": "app", "label": "agent.finished", "kind": "event", "payload": {"type": "agent.finished", "name": "summarize_thread", "agent": "mailmole.thread-summarizer", "status": "SUCCEEDED", "runId": 120, "ms": 900}},
+    {"from": "vx", "to": "vx", "label": "agent_call · agent_result", "title": "The child’s response is in the transcript", "note": "Your follow-up: “even it called another agent … and the respective agent response as well”."},
+    {"from": "vx", "to": "llm", "label": "child output as tool result", "title": "The parent analyses it"},
+    {"from": "llm", "to": "vx", "label": "answer", "kind": "return", "title": "Parent writes its reply"},
+    {"from": "vx", "to": "app", "label": "text.delta …", "kind": "event", "title": "Streamed answer"},
+    {"from": "app", "to": "ui", "label": "text", "kind": "event", "tone": "good", "title": "Summary in the chat"},
+    {"from": "vx", "to": "app", "label": "turn.completed", "kind": "event", "title": "Turn recorded"}
+  ]
+}
+</script>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 4</span>The decisions</h2>
+<p>Four decisions were put to you before any code. Two came back changed, and both changes made the design stricter or more complete.</p>
+<figure class="code" data-file="plans/stream-agents.md" data-start="346" data-lang="text">
+<script type="text/x-code">
+## Decisions (all decided by the user, 2026-11-21)
+
+- **D1 History storage (revised by user 2026-11-21):** store the **entire transcript** per session, including tool
+  calls/results and agent calls with each child agent's response; encrypted at rest; 30-day default retention;
+  purge per session and per subject; optional `record: "refs"` per tool mapping.
+- **D2 One model, two kinds** (presets over memory / delivery / callables) rather than two separate systems. **Agreed.**
+- **D3 Agent calls v1:** children must be TASK agents, depth ≤ 3, no cycles; chat-calls-chat later if needed. **Agreed.**
+- **D4 (stricter, user 2026-11-21): the browser must not even know Vortex exists.** Only product backends call
+  Vortex (keys and URL server-side). The backend translates Vortex's stream into **its own** event format; no
+  Vortex event names, run/session ids, agent keys, provider names or error texts reach the browser. Products may
+  map Vortex session ids to their own conversation ids. (The future Vortex frontend is an admin tool on Vortex itself.)
+</script>
+<ol class="notes">
+  <li data-line="348"><b>D1 as first proposed:</b> encrypt history, store emails <b>only as ids, never content</b>, 30-day retention, purge endpoints. <b>Your follow-up revised it</b> (“each session entire chat history it need to be stored, even it called another agent…”): the whole transcript, including tool results and each child agent’s answer.</li>
+  <li data-line="351"><b>D2</b>, “d2 yes”: one model with kinds. Everything else in the plan (one validator, one runtime, one editor shape) follows from this.</li>
+  <li data-line="352"><b>D3</b>, “d3 yes”: only TASK agents can be called; no chat calling chat; depth ≤ 3; no cycles.</li>
+  <li data-line="353"><b>D4, “d4 no”.</b> The proposal was “browsers never call Vortex directly; MailMole relays the stream; revisit for the Vortex admin frontend”. You rejected the open door and went further: the browser must not even <b>know</b> Vortex exists.</li>
+  <li data-line="355">What “not know” means in practice: no Vortex event names, run or session ids, agent keys, provider names or error texts reach the browser. MailMole translates (built in S1: <code>text.delta</code> → MailMole’s <code>text</code>).</li>
+</ol>
+</figure>
+<div class="callout decision"><span class="t">D1’s trade-off, stated at the time</span>Transcripts now contain content derived from mail (tool results, summaries). Mitigations: encrypted at rest (AES-256-GCM, bound to session and sequence), 30-day default retention per agent, purge per session and per subject, and an optional <code>record: "refs"</code> per tool mapping. What it can’t do: if you restrict a contact <b>later</b>, their content isn’t scrubbed from old transcripts (encrypted content isn’t searchable); a product that needs that calls the per-subject purge.</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 5</span>The roadmap, S1 to S5</h2>
+<p class="small muted">Click a step: what the plan said, what was built, and where it was built differently on purpose.</p>
+<div class="card" id="road">
+  <div id="road-btns" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px"></div>
+  <div id="road-out"></div>
+</div>
+<script>
+(function () {
+  const S = [
+    { k: 'S1', t: 'Streaming', st: 'done', d: '2026-11-21', ch: '08-s1-streaming.html', plan: 'Gateway <code>completeStream()</code> (OpenAI-compatible + Bedrock converse-stream), no fallback after the first byte; a run emitter; <code>delivery: stream</code> for TASK agents; pilot: the thread summary.',
+      built: 'Events <code>run.started</code> → <code>text.delta</code> → <code>run.completed</code>, plus <code>text.reset</code> and <code>error</code>; <code>&lt;thinking&gt;</code> filtered live; disconnect → <code>CANCELLED</code> (migration 0004). MailMole proxies the summary: first text at 1.1 s.',
+      diff: ['<code>text.reset</code> was added (not in the plan’s table) for validation retries.', 'S1 streaming agents couldn’t have tools; S2 lifted that.', 'Found while applying: old revision snapshots lacked <code>delivery</code> → every agent looked changed; fixed with snapshot defaults.'] },
+    { k: 'S2', t: 'Agent calls', st: 'done', d: '2026-11-21', ch: '09-s2-agent-calls.html', plan: 'Description as capability contract; <code>agent_calls</code> table; save rules (exists, usable, no cycles, depth ≤ 3); sub-runs with shared budget and deadline; <code>agent.*</code> events; run tree.',
+      built: 'All of it (migration 0005). Live: a parent called <code>summarize_thread</code> and <code>suggest_replies</code> <b>in parallel</b> (sub-runs 0.7 s and 1.1 s); a restricted thread came back <code>INPUT_UNRESOLVED</code> and the parent said it couldn’t share it.',
+      diff: ['TASK agents may call agents too (otherwise depth &gt; 1 is impossible, and orchestrating task agents are useful).', 'Streaming agents may call tools/agents: prose before a call is withdrawn with <code>text.reset</code>.'] },
+    { k: 'S3', t: 'Sessions + CHAT kind', st: 'done', d: '2026-11-22 → 23', ch: '10-s3-sessions.html', plan: '<code>kind</code> + <code>memory</code>; <code>sessions</code>, <code>session_turns</code>, <code>session_events</code> (encrypted); session APIs; turn lock (409); cancellation; retention; purge.',
+      built: 'All of it (migration 0006). Memory replays SUCCEEDED turns including calls and results. Live (with a renewed Bedrock key): turn 2 called <code>suggest_replies({ threadId: 218 })</code> using the id from turn 1.',
+      diff: ['<code>sessions.locked_at</code> instead of a status enum (one column is the lock and its age).', 'Streams send <code>turn.started</code> / <code>turn.completed</code>.', 'The user’s own message isn’t injection-scanned (it <i>is</i> the request).', '<code>record: "refs"</code> moved to S4.'] },
+    { k: 'S4', t: 'Artifacts', st: 'done', d: '2026-11-24', ch: '11-s4-artifacts.html', plan: '<code>surface { kind, idPath }</code> on mappings; <code>artifact</code> stream event; stored as refs only, never content.',
+      built: '<code>surface</code> on tool and agent mappings (migration 0007); <code>artifact</code> event after <code>*.finished</code>; <code>artifacts[]</code> in JSON results; <code>{ kind, ids }</code> refs on <code>GET /messages</code>.',
+      diff: ['Full results stay in the transcript (your decision 2026-11-23); refs are an <b>extra</b> event.', 'Only JSON agents can be surfaced (so the plan’s <code>draft_reply</code> example needs a JSON drafter).', '<code>record: "refs"</code> not built (a possible later option).'] },
+    { k: 'S5', t: 'Definition schema', st: 'next', d: '', ch: null, plan: '<code>GET /v1/schema/agent-definition</code> and a graph read API (agent → tools / agents / inputs), for a future visual editor.', built: 'Not started.', diff: [] },
+    { k: 'Then', t: 'MailMole AI mailbox', st: 'next', d: '', ch: null, plan: 'MailMole: <code>messages.search</code> tool, an SSE proxy route, the new chat UI (cards + side panel), <code>mailmole.mailbox-assistant</code> as a CHAT agent. Then another integration, then the Vortex frontend.', built: 'Not started.', diff: [] },
+  ];
+  const $ = (id) => document.getElementById(id);
+  function show(i) {
+    const s = S[i];
+    [...$('road-btns').children].forEach((b, j) => b.classList.toggle('primary', i === j));
+    $('road-out').innerHTML = `<h3 style="margin-top:0">${s.k}: ${s.t} <span class="chip ${s.st === 'done' ? 'good' : 'warn'}">${s.st === 'done' ? 'built ' + s.d : 'next'}</span></h3>` +
+      `<p><b>The plan:</b> ${s.plan}</p><p><b>Built:</b> ${s.built}</p>` +
+      (s.diff.length ? '<p style="margin-bottom:4px"><b>Different from the plan, on purpose:</b></p><ul>' + s.diff.map((x) => `<li>${x}</li>`).join('') + '</ul>' : '') +
+      (s.ch ? `<p style="margin-bottom:0"><a href="${s.ch}">Read the chapter →</a></p>` : '');
+  }
+  S.forEach((s, i) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'btn'; b.textContent = `${s.st === 'done' ? '✓ ' : ''}${s.k} ${s.t}`; b.addEventListener('click', () => show(i)); $('road-btns').appendChild(b); });
+  show(0);
+})();
+</script>
+
+<h2>Trade-offs and limits</h2>
+<ul>
+  <li><b>Vortex now stores content.</b> The original promise (“run tables are metadata only”) still holds for runs, but sessions are a deliberate exception (D1). Encryption, retention and purge reduce the risk; they don’t remove it.</li>
+  <li><b>One runtime for everything</b> means every change to the model loop affects task agents, chats and sub-runs at once. In exchange there is one place to get guards, budgets and cancellation right.</li>
+  <li><b>Agent calls cost real model calls.</b> A chat that calls three agents is four model loops. The shared budget and deadline keep that bounded, not cheap.</li>
+  <li><b>D4 costs a translation layer in every product backend.</b> Each app must map Vortex events to its own. In exchange, keys stay server-side and the browser contract belongs to the product.</li>
+  <li><b>“Everything configurable” stops at composition.</b> Which tools, agents, memory and delivery: data. What a tool does, and how a <code>kind</code> renders: code in the app.</li>
+  <li><b>No chat-calls-chat</b> in v1 (D3). Simpler semantics (a callee has no session); revisit if a real need appears.</li>
+</ul>
+
+<h2>Related concepts</h2>
+<div class="table-wrap"><table>
+  <tr><th>Concept</th><th>How it relates</th></tr>
+  <tr><td>Tool calling / function calling</td><td>The mechanism agent calls reuse. An agent is “a tool whose implementation is another model loop”.</td></tr>
+  <tr><td>Multi-agent orchestration</td><td>Here it’s hierarchical (a parent calls children, results flow back up), bounded by depth, cycles and a shared budget, not free-form agents messaging each other.</td></tr>
+  <tr><td>Backend-for-frontend (BFF)</td><td>D4 makes MailMole’s backend the BFF: the browser’s contract is MailMole’s, Vortex is an internal service.</td></tr>
+  <tr><td>Event sourcing (lightly)</td><td>A session is an ordered, append-only list of events from which the chat view and the model’s memory are both derived.</td></tr>
+</table></div>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>Why one agent model with a <code>kind</code>, instead of a separate “stream agent” system?</summary><div>Because the differences are independent settings: streaming, callables and memory don’t come as a package (the thread summary is a TASK that streams; an orchestrator is a TASK that calls agents). Presets over shared dimensions mean one table, one validator, one runtime, and one shape in the future visual editor.</div></details>
+<details class="check"><summary>How does a parent’s model know what <code>summarize_thread</code> does and what to pass?</summary><div>The child’s required <code>description</code> (its capability contract) plus a generated line from its schemas, e.g. <code>Takes: threadId: integer. Returns: text.</code>, and a <code>parameters</code> schema built from its USER inputs.</div></details>
+<details class="check"><summary>The plan’s example surfaces <code>draft_reply</code> (<code>mailmole.reply-generator</code>) as <code>mailmole.draft</code>. Would it save today?</summary><div>No: 422. S4 decided only JSON agents can be surfaced, and <code>reply-generator</code> is a TEXT agent. A JSON drafting agent (e.g. <code>{ draftId, body }</code>) would be needed.</div></details>
+<details class="check"><summary>What makes “summarize the second one” work on turn 2?</summary><div>Memory replays turn 1 as real chat turns <b>including</b> the <code>find_messages</code> call and its result, so the model can see which thread id is second. That’s why the transcript stores tool results (D1 revised).</div></details>
+<details class="check"><summary>What exactly did “d4 no” change?</summary><div>The proposal kept a door open (“revisit for the Vortex admin frontend”). You closed it and widened it: the browser must not even know Vortex exists, so no Vortex event names, ids, agent keys, provider names or error texts reach it. Backends translate everything.</div></details>
+<details class="check"><summary>A contact is restricted a week after a chat showed their mail. Is it removed from the transcript?</summary><div>No. Content is encrypted and not searchable, so it can’t be found and scrubbed. Retention (30 days default) or the per-subject purge removes it. This was the stated cost of D1’s revision.</div></details>
+
+<h2>Where to read more</h2>
+<ul>
+  <li><a href="../../plans/stream-agents.md">plans/stream-agents.md</a>: the whole plan (review table, concepts, runtime, data model, API, save rules, example, steps, decisions)</li>
+  <li><a href="../api.md">docs/api.md</a> § Streaming a run, § Sessions, § Agent definition</li>
+  <li><a href="../architecture.md">docs/architecture.md</a> · <a href="../database.md">docs/database.md</a></li>
+  <li><a href="../../src/modules/agents/definition/capability.ts">capability.ts</a> · <a href="../../src/modules/agents/dto/agent.dto.ts">agent.dto.ts</a> · <a href="../../src/modules/agents/services/agent-validator.service.ts">agent-validator.service.ts</a></li>
+  <li>MailMole: <code>mailmole-backend/plans/ai-to-vortex-migration.md</code> § Phase 2 (the update that sends mailbox chat here)</li>
+</ul>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

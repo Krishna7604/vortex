@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<body data-chapter="index">
+<main class="content">
+
+<div class="eyebrow">Vortex Learn · start here</div>
+<h1>What we built in Vortex, and how it works</h1>
+<p class="lede">Vortex is the one place where AI agents live for every app: MailMole, ExProf, and whatever comes next. Apps never call a model directly. They call Vortex, and Vortex calls the model and the apps’ own tools. These pages walk through each build step: why it was needed, what was built, the real code, and how data flows through it.</p>
+<div class="meta">
+  <span class="chip good">v1 (Phases 0–3) done</span>
+  <span class="chip good">Stream agents S1–S4 done</span>
+  <span class="chip">Next: S5 definition schema</span>
+</div>
+
+<div class="callout"><span class="t">How to read this</span>Each chapter starts with what you asked for, then what was built, then the problem, how it works, the real code (click the ● line numbers), and step-through flows (press <b>Next</b>, or use the ← → keys). End each one with “Check yourself”. Chapters you’ve finished get a ✓ in the sidebar (stored only in this browser).</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>The whole system on one page</h2>
+<p>Click any box. Each one says what it does and which chapter built it.</p>
+
+<div class="map" data-hint="Click any box to see what it does and where it came from.">
+  <div class="map-grid">
+    <div class="map-label">Browsers (never talk to Vortex)</div>
+    <div class="map-row">
+      <button class="node app">MailMole frontend<small>chat UI, cards, side panel</small><span class="info"><p>Talks only to the MailMole backend. Decision D4: the browser must not know Vortex exists. Streams reach it through MailMole’s own proxy (<a href="08-s1-streaming.html">S1</a>); artifacts become cards (<a href="11-s4-artifacts.html">S4</a>).</p></span></button>
+    </div>
+    <div class="map-arrow">▼ the app’s own API</div>
+    <div class="map-label">Apps (clients)</div>
+    <div class="map-row">
+      <button class="node app">MailMole backend<small>client · tool provider</small><span class="info"><p>A <b>client</b> with namespace <code>mailmole</code>. It <b>consumes</b> agents (run key) and <b>provides</b> tools over signed HTTP. Its agents and tools are declared in its own <code>vortex.manifest.json</code> (<a href="03-phase1_5-generalization.html">Phase 1.5</a>). Its AI features moved here in <a href="06-mailmole-migration.html">chapter 06</a>.</p></span></button>
+      <button class="node app">ExProf<small>future client</small><span class="info"><p>The second app the platform was designed for. Same onboarding as any client: key, manifest, tools. Nothing in Vortex is specific to MailMole (<a href="03-phase1_5-generalization.html">Phase 1.5</a>).</p></span></button>
+      <button class="node app">Any next app<small>N clients</small><span class="info"><p>The goal you set: “one center point” for many apps. A new app = a client row, a key, a manifest.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ HTTPS · Bearer vx_… key · /v1</div>
+    <div class="map-label">Vortex: the edge</div>
+    <div class="map-row">
+      <button class="node core">ClientAuthGuard<small>keys, scopes run | manage</small><span class="info"><p>Resolves the API key (sha256-hashed in <code>client_api_keys</code>, cached 30 s) to a client; checks scopes. Admin routes use a separate admin key. <a href="01-phase0.html">Phase 0</a> → generalized in <a href="03-phase1_5-generalization.html">1.5</a>.</p></span></button>
+      <button class="node core">Registry + manifests<small>providers, tools, agents</small><span class="info"><p><code>RegistryService</code> holds every rule for providers/tools/agents, used by both app and admin routes. <code>PUT /v1/registry/apply</code> applies a manifest idempotently (validate all → diff → one transaction). <a href="02-phase1-tools.html">Phase 1</a>, <a href="03-phase1_5-generalization.html">1.5</a>.</p></span></button>
+      <button class="node core">AgentValidator<small>save-time rules</small><span class="info"><p>Every agent definition is checked when saved (inputs, mappings, tools, agent calls, depth/cycles, surfaces) and every problem is reported at once (422). Each change is a revision. Editors can run it without saving (<code>…/validate</code>) and read the definition schema and graph. <a href="04-phase2-agents.html">Phase 2</a>, extended in S2–S4, exposed for editors in <a href="12-s5-definition-schema.html">S5</a>.</p></span></button>
+    </div>
+    <div class="map-arrow">▼</div>
+    <div class="map-label">Vortex: running agents</div>
+    <div class="map-row">
+      <button class="node core">SessionsService<small>CHAT turns</small><span class="info"><p><code>POST /v1/sessions/:id/messages</code>: lock the session → load memory (last N turns) → run the CHAT agent → record every event encrypted → unlock. <a href="10-s3-sessions.html">S3</a>.</p></span></button>
+      <button class="node core">RuntimeService<small>the one engine</small><span class="info"><p>Inputs → guard → prompt → <b>model loop</b> (tool calls, agent calls) → validated output → run row. TASK runs via <code>POST /v1/runs</code>; CHAT turns via <code>runChat</code>. <a href="04-phase2-agents.html">Phase 2</a>, <a href="05-phase3-ondemand.html">3</a>, S1–S4.</p></span></button>
+      <button class="node core">Sub-runs<small>agents calling agents</small><span class="info"><p>A child agent is offered to the model like a tool. It runs through the same engine as its own run (<code>parent_run_id</code>, depth ≤ 3, shared budget and deadline). <a href="09-s2-agent-calls.html">S2</a>.</p></span></button>
+      <button class="node core">Run emitter<small>SSE events</small><span class="info"><p>Streams <code>text.delta</code>, <code>tool.*</code>, <code>agent.*</code>, <code>artifact</code>, <code>run.completed</code> (or <code>turn.*</code> in sessions). A no-op for JSON callers. <a href="08-s1-streaming.html">S1</a>, <a href="11-s4-artifacts.html">S4</a>.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ outbound</div>
+    <div class="map-row">
+      <button class="node core">ToolExecutor<small>access → args → adapter → result</small><span class="info"><p>The only path to a tool: <code>AccessPolicy</code> decides who may use it, args are validated, the adapter (HTTP) sends an HMAC-signed request, and the result is validated against the tool’s <code>resultSchema</code>. <a href="02-phase1-tools.html">Phase 1</a>.</p></span></button>
+      <button class="node core">LLM gateway<small>providers + fallback</small><span class="info"><p>Bedrock, OpenAI-compatible, OpenRouter, Zen. Tries providers in order or the one an agent pins. Production allows only providers that don’t retain prompts. Never logs prompts or outputs. <a href="04-phase2-agents.html">Phase 2</a>.</p></span></button>
+      <button class="node store">Postgres<small>Drizzle, no raw SQL</small><span class="info"><p>Clients, keys, secrets (AES-256-GCM), providers, tools, agents (+ revisions, inputs, tools, calls), runs (metadata only), sessions/turns/events (encrypted). Expand-only migrations 0000–0007. <a href="01-phase0.html">Phase 0</a> onward.</p></span></button>
+    </div>
+    <div class="map-arrow">▼</div>
+    <div class="map-row">
+      <button class="node ext">App tool servers<small>e.g. MailMole /tools</small><span class="info"><p>Product data stays in the product. Vortex calls the app’s tools with signed requests (<code>docs/tool-contract.md</code>); the app verifies the signature and answers for the given subject. <a href="02-phase1-tools.html">Phase 1</a>.</p></span></button>
+      <button class="node ext">Model providers<small>Bedrock, OpenAI-compatible…</small><span class="info"><p>The actual LLMs, reached only through the gateway.</p></span></button>
+    </div>
+  </div>
+</div>
+
+<h2>One chat message, through every layer</h2>
+<p>This flow touches almost every chapter. Each step names the chapter that built it.</p>
+<div class="flow">
+<script type="application/json">
+{
+  "title": "“Show Ravi’s last emails”, end to end",
+  "subtitle": "The planned MailMole mailbox chat, on what exists today",
+  "intro": "Walk through it once to see how the chapters fit together. Each step says which chapter explains it in depth.",
+  "lanes": [
+    {"id": "ui", "label": "Browser"},
+    {"id": "app", "label": "MailMole", "sub": "backend"},
+    {"id": "vx", "label": "Vortex"},
+    {"id": "db", "label": "Postgres", "sub": "Vortex DB"},
+    {"id": "llm", "label": "Model", "sub": "via gateway"},
+    {"id": "tool", "label": "MailMole tools"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "chat message", "title": "The browser talks only to MailMole", "note": "Decision D4 (chapter 07): the browser never knows Vortex exists."},
+    {"from": "app", "to": "vx", "label": "POST /v1/sessions/:id/messages", "title": "MailMole calls Vortex with its run key", "note": "Bearer `vx_<prefix>_<secret>`, scope `run`. Key → client (chapters 01, 03). `Accept: text/event-stream` asks for a stream (chapter 08)."},
+    {"from": "vx", "to": "db", "label": "lock turn · load memory", "title": "Session lock + memory", "note": "One turn at a time per session; the last N turns are decrypted and rebuilt as model messages (chapter 10)."},
+    {"from": "vx", "to": "db", "label": "load agent revision", "title": "The agent is data", "note": "The CHAT agent definition: description, instructions, tools, agent calls, limits, surfaces (chapters 00, 04, 09, 11)."},
+    {"from": "vx", "to": "llm", "label": "prompt + callables", "title": "Model call through the gateway", "note": "Trusted instructions apart from the untrusted `<data>`; tools and agents both appear as tool specs (chapters 04, 05, 09)."},
+    {"from": "llm", "to": "vx", "label": "tool call find_messages", "kind": "return", "title": "The model chooses a tool", "note": "On-demand tools (chapter 05)."},
+    {"from": "vx", "to": "tool", "label": "HMAC-signed POST", "title": "ToolExecutor calls MailMole’s tool", "note": "Access policy → args validated → signed request with the subject header → result validated (chapter 02)."},
+    {"from": "tool", "to": "vx", "label": "{ messages: [...] }", "kind": "return", "title": "Result, validated against resultSchema"},
+    {"from": "vx", "to": "app", "label": "tool.finished · artifact", "kind": "event", "tone": "good", "title": "Cards go to the app now", "note": "Surfaced result → `artifact` event with `kind` and `ids` (chapter 11). MailMole renders cards."},
+    {"from": "vx", "to": "llm", "label": "result (capped, scanned)", "title": "The model gets the result too", "note": "Capped to `maxResultChars`, injection-scanned (chapters 04, 05)."},
+    {"from": "llm", "to": "vx", "label": "answer text", "kind": "return", "title": "The model writes a short answer"},
+    {"from": "vx", "to": "app", "label": "text.delta …", "kind": "event", "title": "Streams in as it’s written", "note": "SSE (chapter 08). MailMole re-emits it in its own format to the browser."},
+    {"from": "vx", "to": "db", "label": "events (encrypted) · run row", "title": "Everything recorded", "note": "Transcript events encrypted per session; run rows hold metadata only (chapters 04, 10)."},
+    {"from": "vx", "to": "app", "label": "turn.completed", "kind": "event", "title": "Turn done, lock released"},
+    {"from": "app", "to": "ui", "label": "answer + cards", "kind": "return", "tone": "good", "title": "The user sees the answer next to the cards"}
+  ]
+}
+</script>
+</div>
+
+<h2>The timeline</h2>
+<p>Every step in order. Solid dots are built, violet dots are design/plan chapters, hollow dots are next.</p>
+<ol class="timeline" id="timeline"></ol>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  const ol = document.getElementById('timeline');
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  for (const c of (window.VORTEX_CHAPTERS || [])) {
+    if (c.group || c.id === 'index') continue;
+    const li = document.createElement('li');
+    li.className = c.status === 'next' ? 'next' : c.status === 'plan' ? 'plan' : '';
+    const top = `<div class="tl-top"><b>${esc(c.num)} · ${esc(c.title)}</b><span>${esc(c.date || 'next')}</span></div><p>${esc(c.summary || '')}</p>`;
+    li.innerHTML = '<span class="dot"></span>' + (c.file && c.status !== 'next' ? `<a class="tl" href="${esc(c.file)}">${top}</a>` : `<div class="tl" style="border:1px dashed var(--line-2);border-radius:10px;padding:12px 16px">${top}</div>`);
+    ol.appendChild(li);
+  }
+});
+</script>
+
+<h2>Vocabulary</h2>
+<p>These words mean exactly one thing everywhere in Vortex (plans/agent-runtime-v1.md § 2, extended since).</p>
+<input class="search" type="search" placeholder="Filter terms…" data-filter="#gloss" aria-label="Filter vocabulary">
+<dl class="gloss" id="gloss">
+  <dt>Client</dt><dd>An app using Vortex (<code>mailmole</code>). Its key is its <b>namespace</b>: every tool and agent it owns is <code>mailmole.&lt;name&gt;</code>.</dd>
+  <dt>API key</dt><dd><code>vx_&lt;prefix&gt;_&lt;secret&gt;</code>, stored as sha256, scopes <code>run</code> (run agents) and/or <code>manage</code> (change the registry). Revocable, optional expiry.</dd>
+  <dt>Platform admin</dt><dd>Onboards clients, issues keys, can act for any client. Separate admin key.</dd>
+  <dt>Subject</dt><dd>The end user a run acts for, an opaque string from the client (<code>user:42</code>). Sent to tools in a header; never shown to the model.</dd>
+  <dt>Tool provider</dt><dd>A service hosting tools (MailMole backend). Base URL, signing secret, <code>kind</code> (adapter, e.g. HTTP).</dd>
+  <dt>Tool</dt><dd>One callable operation: path, description, args and result JSON Schemas, scope (<code>user</code>/<code>service</code>).</dd>
+  <dt>Secret</dt><dd>A client-owned value (e.g. the tool-signing key), AES-256-GCM encrypted, set-only; referenced as <code>db:name</code>.</dd>
+  <dt>Manifest</dt><dd><code>vortex.manifest.json</code> in each app repo: its providers, tools and agents, applied idempotently.</dd>
+  <dt>Agent</dt><dd>A definition, not code: description (what it can do), instructions, inputs, output contract, tools, agent calls, limits, fallback. Run by the generic runtime.</dd>
+  <dt>Revision</dt><dd>A snapshot of an agent definition per change; saving an unchanged definition creates nothing.</dd>
+  <dt>Input / source</dt><dd>A named value the agent receives, from exactly one source: <code>USER</code>, <code>DEFAULT</code>, <code>SYSTEM</code> or <code>TOOL</code> (fetched before the model runs).</dd>
+  <dt>On-demand tool</dt><dd>A tool the <b>model</b> may choose to call during a run (<code>agent_tools</code>).</dd>
+  <dt>Run</dt><dd>One execution: resolve inputs → model loop → validated output. Stored as metadata only.</dd>
+  <dt>Fallback output</dt><dd>What a run returns when it fails, with a status the caller can check (“fail closed”).</dd>
+  <dt>Injection guard</dt><dd>Scans untrusted data (user text, tool results) for prompt-injection patterns before the model sees it.</dd>
+  <dt>Dry-run</dt><dd>An admin-only run that returns the full trace (prompt and answers) and saves nothing. Disabled in production.</dd>
+  <dt>Kind</dt><dd><code>TASK</code> (inputs → one output, <code>POST /v1/runs</code>) or <code>CHAT</code> (a conversation in a session).</dd>
+  <dt>Agent call / sub-run</dt><dd>Another agent the model may call like a tool; it runs as its own run linked by <code>parent_run_id</code>.</dd>
+  <dt>Run event / SSE</dt><dd>Streamed events: <code>run.started</code>, <code>text.delta</code>, <code>tool.*</code>, <code>agent.*</code>, <code>artifact</code>, <code>run.completed</code>, <code>error</code>.</dd>
+  <dt>Session / turn</dt><dd>One end user’s conversation with a CHAT agent; each message is a turn (one run). The whole transcript is stored encrypted.</dd>
+  <dt>Memory window</dt><dd>How many earlier turns go back to the model with a new message.</dd>
+  <dt>Retention</dt><dd>How long a session’s content is kept before the hourly purge wipes it.</dd>
+  <dt>Artifact</dt><dd>A successful call’s validated result sent straight to the app to render (<code>surface { kind, idPath? }</code>); sessions keep kind + ids.</dd>
+  <dt>Surface</dt><dd>The setting on a tool/agent mapping that makes its results artifacts.</dd>
+  <dt>idPath</dt><dd><code>$</code> + <code>.field</code>/<code>[*]</code> steps saying where the ids are in a result, checked against its schema at save time.</dd>
+  <dt>Definition schema</dt><dd><code>GET /v1/schema/agent-definition</code>: JSON Schema of an agent definition, generated from the zod schema that checks saves, plus rules, defaults and providers (S5).</dd>
+  <dt>Validate (dry)</dt><dd><code>POST …/agents/:key/validate</code>: every save rule, nothing written; 200 with <code>valid</code>, <code>problems</code>, <code>document</code>.</dd>
+  <dt>Definition graph</dt><dd><code>GET …/graph</code>: agents, inputs, tools, providers as nodes with typed edges (<code>has_input</code>, <code>fetches</code>, <code>depends_on</code>, <code>uses_tool</code>, <code>calls_agent</code>, <code>hosted_by</code>).</dd>
+  <dt>affectedAgents</dt><dd>With a graph focus: every agent that reaches the node by walking edges backward, i.e. what may break if it changes.</dd>
+</dl>
+
+<h2>Keeping this up to date</h2>
+<p>Every new build step gets a chapter, the same way (<a href="README.md">docs/learn/README.md</a>): copy <code>_template.html</code>, add it to <code>assets/chapters.js</code> (the timeline above and the sidebar update themselves), add new terms here, and run <code>node docs/learn/check.mjs</code> so every code excerpt is verified against the source.</p>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

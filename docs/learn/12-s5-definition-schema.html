@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S5 Definition Schema · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+<style>
+.gx { display:grid; grid-template-columns: minmax(0,1fr) minmax(0,1.2fr); gap:14px; margin:14px 0; }
+@media (max-width: 760px) { .gx { grid-template-columns: 1fr; } }
+.gx .list { max-height: 420px; overflow:auto; border:1px solid var(--line); border-radius:10px; padding:6px; background:var(--surface); }
+.gx .list button { display:block; width:100%; text-align:left; font:inherit; font-size:13px; padding:4px 8px; border:0; border-radius:6px; background:transparent; color:var(--ink); cursor:pointer; }
+.gx .list button:hover { background: var(--surface-2); }
+.gx .list button.on { outline:2px solid var(--accent); }
+.gx .list button.used { background: var(--good-soft); }
+.gx .list button.usedby { background: var(--warn-soft); }
+.gx .list .grp { font-size:11px; text-transform:uppercase; letter-spacing:.06em; opacity:.65; margin:8px 8px 2px; }
+.gx .out { border:1px solid var(--line); border-radius:10px; padding:12px 14px; background:var(--surface); font-size:14px; }
+.gx .out ul { margin:6px 0 10px; padding-left:18px; }
+.gx .legend span { display:inline-block; padding:1px 8px; border-radius:6px; margin-right:6px; font-size:12px; }
+</style>
+</head>
+<body data-chapter="12-s5">
+<main class="content">
+
+<div class="eyebrow">Chapter 12 · Stream agents · S5</div>
+<h1>Definitions an editor can read: schema, validate, graph</h1>
+<p class="lede">Agents are data, so a visual editor should be able to build them without anyone writing JSON by hand. S5 gives it three read-only APIs: what a definition may contain, whether a draft is valid, and how everything connects.</p>
+<div class="meta">
+  <span class="chip good">Built 2026-11-25</span>
+  <span class="chip">131 unit · 120 e2e passing</span>
+  <span class="chip">no migration (read-only)</span>
+  <span class="chip accent">plans/stream-agents.md § S5</span>
+</div>
+
+<div class="ask">
+  <p>“complete s5”</p>
+  <p class="small muted" style="font-style:normal">2026-11-25. S5 comes from your goal on 2026-11-21: “everything configurable” so a Vortex frontend can configure agents visually later. The plan line was: <code>GET /v1/schema/agent-definition</code>, plus a graph read API (agent → tools/agents/inputs).</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was built</h2>
+<div class="built">
+  <div><b>Definition schema</b><p><code>GET /v1/schema/agent-definition</code> (any key). A JSON Schema <b>generated from the zod schema that checks saves</b>, plus the rules a schema can't express, the defaults, and this Vortex's providers.</p></div>
+  <div><b>Validate without saving</b><p><code>POST …/agents/:key/validate</code>. The real validator runs and nothing is written. It always returns 200 with <code>{ valid, problems, outcome, document }</code>.</p></div>
+  <div><b>Definition graph</b><p><code>GET /v1/registry/graph</code>. Nodes are agents, inputs, tools and providers, joined by 6 typed edges, with warnings for references that broke after saving.</p></div>
+  <div><b>Focus / impact</b><p><code>?agent=</code> or <code>?tool=</code> keeps one node, what it uses and what uses it, plus <code>affectedAgents</code>: who may break if it changes.</p></div>
+</div>
+<div class="stats">
+  <div class="stat"><b>+9</b><span>unit tests (schema, graph)</span></div>
+  <div class="stat"><b>+7</b><span>e2e tests (routes, scopes, focus)</span></div>
+  <div class="stat"><b>0</b><span>new tables or migrations</span></div>
+  <div class="stat"><b>9</b><span>MailMole agents that depend on <code>threads.get</code> (live)</span></div>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 1</span>The problem</h2>
+<p>Today an agent is created by sending a JSON document to <code>PUT /v1/registry/agents/:key</code>, usually from a manifest file. That works for a developer. Now picture the future Vortex frontend: a page with a form to create an agent, and a canvas that draws the agents as boxes and arrows. To build it, the frontend has to know three things:</p>
+<div class="tabs">
+  <section data-tab="1. What fields exist?">
+    <p>Which fields does a definition have? Which are required, and what ranges apply (for example, <code>maxSteps</code> is 1–10)? What does each field mean? Without an API, the frontend <b>copies these rules into its own code</b>. The day the backend adds a field (like S4's <code>surface</code>), the form is out of date and nobody notices.</p>
+  </section>
+  <section data-tab="2. Is my draft valid?">
+    <p>Many rules span fields or need the database. For example: <em>“a CHAT agent must be TEXT”</em>, <em>“this tool must exist and be enabled”</em>, <em>“no call cycles, depth ≤ 3”</em>, <em>“idPath must exist in the result schema”</em>. A form can't check those by itself. The only way to find out today is to <b>save</b>, and a save that passes creates a new revision, which you may not want while you're still editing.</p>
+  </section>
+  <section data-tab="3. How does it all connect?">
+    <p>To draw the canvas, you need <em>agent → its inputs → the tools they fetch → the provider hosting each tool</em>, and <em>agent → agents it calls</em>. You also need to answer <b>“if I change <code>mailmole.threads.get</code>, what breaks?”</b> Today that means reading every agent definition by hand.</p>
+  </section>
+</div>
+
+<h2><span class="part">Part 1</span>The mental model</h2>
+<p>All three answers already exist inside Vortex. S5 <b>exposes them</b> instead of building anything new:</p>
+<div class="map" data-hint="Click any box.">
+  <div class="map-grid">
+    <div class="map-label">Already inside Vortex</div>
+    <div class="map-row">
+      <button class="node core">zod <code>agentBody</code><small>checks every save body</small><span class="info"><p>The shape rules (fields, types, ranges, enums, no unknown fields) already live in <code>agents/dto/agent.dto.ts</code>. S5 turns that same object into JSON Schema, so the schema an editor reads <b>is</b> the request check and the two can't drift apart.</p></span></button>
+      <button class="node core">AgentValidatorService<small>every save rule</small><span class="info"><p>Cross-field and registry rules (kinds, tools exist, cycles, idPath…). <code>prepare()</code> already validates and diffs <b>without writing</b>; a save only writes afterwards. S5's validate route just stops before the write.</p></span></button>
+      <button class="node store">Relation tables<small>agent_inputs · agent_tools · agent_calls</small><span class="info"><p>Every save writes the current revision's references as rows (with foreign keys to tools and agents). That's exactly the graph's edges. S5 reads them with Drizzle's relational query API. No new table is needed.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ exposed as</div>
+    <div class="map-row">
+      <button class="node new core">GET /v1/schema/agent-definition<small>what may a definition contain</small><span class="info"><p>JSON Schema plus rules as text, defaults, patterns, and this Vortex's providers. Any key, since it holds nothing secret.</p></span></button>
+      <button class="node new core">POST …/agents/:key/validate<small>is this draft OK</small><span class="info"><p>The same validator as a save. Always 200; <code>problems</code> equals a save's 422 message.</p></span></button>
+      <button class="node new core">GET …/graph<small>how it connects</small><span class="info"><p>Nodes and typed edges, warnings, and an optional focus with <code>affectedAgents</code>. Manage scope, own namespace; the admin route can see every client.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ read by</div>
+    <div class="map-row">
+      <button class="node app">Vortex frontend (later)<small>forms + canvas</small><span class="info"><p>It builds forms from <code>schema</code>, checks drafts with validate as the user types, and draws the canvas from the graph. When you select a tool, it can warn which agents would be affected.</p></span></button>
+      <button class="node app">An app's settings UI<small>e.g. MailMole admin</small><span class="info"><p>Same APIs, scoped to its own namespace by its manage key.</p></span></button>
+    </div>
+  </div>
+</div>
+<div class="callout decision"><span class="t">Key idea</span><p>Keep <b>one source of truth per kind of rule</b>. Shape rules live in zod, and the published schema is <em>generated</em> from it. Cross-field rules live in the validator, and the published check <em>runs</em> it. The graph is <em>read</em> from the rows the runtime itself uses. Nothing is written down twice except the human-readable list of rules, and that list is explicitly labelled as a summary.</p></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 2</span>The definition schema</h2>
+<p>Zod 4 has <code>z.toJSONSchema()</code>, which walks a zod schema and emits standard JSON Schema 2020-12. Before S5, the comments explaining each field lived in JSDoc, which is invisible at runtime. S5 moved them into <code>.meta({ description })</code>, so they end up in the schema an editor reads.</p>
+
+<figure class="code" data-file="src/modules/agents/dto/agent.dto.ts" data-start="4" data-lang="ts">
+<script type="text/x-code">
+// The agent definition document. These zod schemas check request bodies AND generate the
+// published JSON Schema (GET /v1/schema/agent-definition), so the `.meta()` text here is what an
+// editor shows next to each field. `pattern` in meta is a hint for editors only: the validator
+// (AgentValidatorService) enforces it, so that every problem is reported together.
+
+const jsonObject = z.record(z.string(), z.unknown());
+const hint = (re: RegExp) => re.source;
+
+export const agentKeyParam = z.string().regex(AGENT_KEY_PATTERN, 'agent key must be "<client>.<name>", e.g. "mailmole.thread-labeler"');
+
+export const agentInputBody = z
+  .object({
+    name: z.string().meta({ description: 'Input name, used as {{input.<name>}} and in "$from" refs.', pattern: hint(INPUT_NAME_PATTERN) }),
+    description: z.string().max(500).optional().meta({ description: 'What the value is (shown to the model and to callers).' }),
+    source: z.enum(['USER', 'DEFAULT', 'SYSTEM', 'TOOL']).meta({
+      description: 'Where the value comes from: USER (the caller), DEFAULT (defaultValue), SYSTEM (systemKey: now/timezone), TOOL (a tool called before the model, with argsMapping).',
+    }),
+</script>
+<ol class="notes">
+  <li data-line="4">The header states the contract: one zod object does <b>two jobs</b>. Edit a field here and the request check and the published schema change together.</li>
+  <li data-line="6">Why are patterns only <b>hints</b>? If zod enforced <code>exposeAs</code>'s pattern, a bad name would fail with a <code>400 VALIDATION_FAILED</code> <em>before</em> the validator ran, and you'd see one problem instead of all of them. The validator already enforces the pattern, so the schema just tells the editor about it.</li>
+  <li data-line="10"><code>hint()</code> turns the validator's own RegExp into its <code>source</code> string, so the hint can't disagree with the check: both come from the same constant in <code>agents.constants.ts</code>.</li>
+  <li data-line="16"><code>.meta()</code> attaches data to the schema in zod's global registry. It changes nothing about validation. <code>toJSONSchema</code> copies the keys onto the output, so this becomes <code>{"type":"string","description":"Input name…","pattern":"^[a-z]…"}</code>.</li>
+  <li data-line="18">An enum becomes <code>{"enum":["USER","DEFAULT","SYSTEM","TOOL"]}</code>, which an editor can render as a dropdown. The description says what each option means.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/agents/definition/definition-schema.ts" data-start="41" data-lang="ts">
+<script type="text/x-code">
+let cached: Record<string, unknown> | undefined;
+
+/** JSON Schema (2020-12) of the document apps send: generated from the same zod schema that checks requests. */
+export function agentDefinitionJsonSchema(): Record<string, unknown> {
+  cached ??= {
+    $id: `vortex:agent-definition/v${DEFINITION_SCHEMA_VERSION}`,
+    title: 'Vortex agent definition',
+    ...z.toJSONSchema(agentBody, { io: 'input', unrepresentable: 'any' }),
+  };
+  return cached;
+}
+</script>
+<ol class="notes">
+  <li data-line="41">The schema never changes while the server runs, so it's built once and cached in a module variable.</li>
+  <li data-line="45"><code>??=</code> assigns only if <code>cached</code> is still undefined, so this is lazy initialization in one line.</li>
+  <li data-line="46"><code>$id</code> includes the version. An editor that caches the schema can tell when it changed (<code>DEFINITION_SCHEMA_VERSION</code> is bumped on shape changes).</li>
+  <li data-line="48"><b><code>io: 'input'</code></b> matters. A zod schema has two sides: what it <em>accepts</em> (input) and what it <em>returns</em> after defaults are applied (output). On the input side, <code>kind</code> is optional (it defaults to TASK); on the output side it's always present. An editor fills in what a user <b>sends</b>, so it needs the input side. <code>unrepresentable: 'any'</code> turns anything JSON Schema can't express into <code>{}</code> instead of throwing an error.</li>
+</ol>
+</figure>
+
+<p>The schema covers the <em>shape</em>. The response adds what a schema can't hold:</p>
+<figure class="code" data-file="src/modules/agents/services/definition-schema.service.ts" data-start="16" data-lang="ts">
+<script type="text/x-code">
+  describe() {
+    const defaultChain = this.gateway.chain().map((p) => p.name);
+    return {
+      version: DEFINITION_SCHEMA_VERSION,
+      schema: agentDefinitionJsonSchema(),
+      rules: DEFINITION_RULES,
+      ...definitionFacts(),
+      /** Providers an agent may pin here (configured and allowed), in no particular order; `defaultChain` is the order used when none is pinned. */
+      providers: this.gateway
+        .describe()
+        .filter((p) => p.allowed)
+        .map((p) => ({ name: p.name, defaultModel: p.defaultModel, tools: p.capabilities.tools, stream: p.capabilities.stream, jsonMode: p.capabilities.jsonMode })),
+      defaultChain,
+      /** Whether CHAT agents can be saved here (transcripts need the encryption key). */
+      chatAvailable: Boolean(this.config.get<string>('SECRETS_ENCRYPTION_KEY')),
+    };
+  }
+</script>
+<ol class="notes">
+  <li data-line="17"><code>defaultChain</code> is the order of providers a run tries when the agent doesn't pin one. It comes from the gateway's real config (<code>LLM_PROVIDER</code> + fallbacks), filtered to the allowed ones.</li>
+  <li data-line="21"><code>rules</code> is <code>DEFINITION_RULES</code>: 14 <code>{ path, rule }</code> lines in plain English (for example, “"stream" needs outputMode TEXT”), so an editor can show them as help text. It's a <b>summary</b>; the validate route is the authority.</li>
+  <li data-line="22">The key pattern, the field patterns, the defaults a save fills in (limits, memory, maxCalls), the call-depth limit and the system keys all come from the same constants the validator uses.</li>
+  <li data-line="26">Only <b>allowed</b> providers are listed (configured, and in production also retention <code>none</code>). An editor's “pin a provider” dropdown then offers only choices a save would accept. API keys are never part of <code>describe()</code>, and the e2e test checks the stub key isn't in the body.</li>
+  <li data-line="30">CHAT agents need <code>SECRETS_ENCRYPTION_KEY</code> (transcripts are encrypted). If it's missing, an editor can grey out “CHAT” instead of letting the user hit a 422.</li>
+</ol>
+</figure>
+
+<details class="more"><summary>What the response looks like (trimmed)</summary>
+<pre class="plain">{ "version": 1,
+  "schema": { "$id": "vortex:agent-definition/v1", "title": "Vortex agent definition",
+              "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+              "properties": { "kind": { "default": "TASK", "enum": ["TASK","CHAT"], "description": "TASK: inputs → one output…" }, … 14 fields },
+              "required": ["description","instructions","outputMode","fallbackOutput"], "additionalProperties": false },
+  "rules": [ { "path": "delivery", "rule": "\"stream\" needs outputMode TEXT." }, … ],
+  "key": { "pattern": "^[a-z][a-z0-9]{1,31}\\.[a-z][a-z0-9-]{0,63}$", "example": "mailmole.thread-labeler" },
+  "patterns": { "inputName": "…", "exposeAs": "…", "surfaceKind": "…" },
+  "defaults": { "limits": { "maxSteps": 4, … }, "memory": { "maxTurns": 20, "maxTokens": 12000, "retentionDays": 30 }, … },
+  "maxAgentCallDepth": 3, "systemKeys": ["now","timezone"],
+  "providers": [ { "name": "bedrock", "defaultModel": "…", "tools": true, "stream": true, "jsonMode": true } ],
+  "defaultChain": ["bedrock"], "chatAvailable": true }</pre>
+</details>
+
+<div class="callout good"><span class="t">How we know it can't drift</span><p><code>definition-schema.spec.ts</code> checks that the schema's properties are exactly <code>Object.keys(agentBody.shape)</code>. It then runs the same documents through <b>both</b> zod and Ajv (a JSON Schema validator): a good one passes both; an unknown field, a bad enum, a short description and an out-of-range limit fail both.</p></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 3</span>Validate without saving</h2>
+<p>A save already worked in two steps: <code>prepare()</code> (validate, normalize, compare with the current revision), then <code>write()</code>. Validate is <code>prepare()</code> with no write:</p>
+<figure class="code" data-file="src/modules/agents/services/agents.service.ts" data-start="106" data-lang="ts">
+<script type="text/x-code">
+  async check(actor: Actor, key: string, body: AgentBody): Promise<{ key: string; valid: boolean; problems: string[]; outcome: PreparedAgent['outcome']; document: AgentDocument }> {
+    const owner = await this.ownerFor(actor, key);
+    const { problems, prepared } = await this.prepare(owner, key, body);
+    return { key, valid: problems.length === 0, problems, outcome: prepared.outcome, document: prepared.document };
+  }
+</script>
+<ol class="notes">
+  <li data-line="107"><code>ownerFor</code> applies the namespace rule first. App <code>mailmole</code> can't check <code>exprof.x</code> (403), so validate doesn't let anyone probe another client's names.</li>
+  <li data-line="108">The same <code>prepare()</code> a save calls, with the same DB lookups (tools, agents, callers). That's why the e2e test can assert <code>problems</code> <b>equals</b> the 422 message of a save of the same body.</li>
+  <li data-line="109"><code>document</code> is the normalized definition (every default filled in, input <code>trust</code> derived, and so on), which lets an editor show “this is what will be stored”. <code>outcome</code> tells it whether Save would create a revision or do nothing (<code>unchanged</code>).</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/registry/controllers/registry.controller.ts" data-start="52" data-lang="ts">
+<script type="text/x-code">
+  /** Every save-time rule, nothing written: `{ valid, problems, outcome, document }` (200 even when invalid). */
+  @Post('agents/:key/validate')
+  @HttpCode(200)
+  validateAgent(
+    @CurrentClient() client: AuthenticatedClient,
+    @Param('key', new ZodValidationPipe(agentKeyParam)) key: string,
+    @Body(new ZodValidationPipe(agentBody)) body: AgentBody,
+  ) {
+    return this.agents.check(actorOf(client), key, body);
+  }
+</script>
+<ol class="notes">
+  <li data-line="54">Nest returns 201 for POST by default. Nothing is created here, so it's set to 200.</li>
+  <li data-line="58">The body still passes the zod pipe first, so a <b>shape</b> error (an unknown field, a wrong type) is still a <code>400</code>. Only rule problems come back inside a 200.</li>
+</ol>
+</figure>
+
+<div class="callout decision"><span class="t">Decision: 200 with problems, not 422</span><p>An editor calls validate constantly, maybe on every pause in typing. An invalid draft is the <em>normal</em> state while someone is editing, not an error, and logging or alerting on 4xx would be noise. So validate answers 200 with <code>valid: false</code>, while a real save keeps its 422. The manifest's <code>?plan=1</code> still throws 422, because a manifest is a final file, not a draft.</p></div>
+
+<div class="flow">
+<script type="application/json">
+{ "title": "An editor checks a draft, then saves it",
+  "subtitle": "validate runs the full rules and writes nothing; save runs the same rules and writes",
+  "intro": "A user is building `mailmole.digest` in a form. The editor already loaded the schema and built the form from it.",
+  "lanes": [
+    {"id": "ui", "label": "Editor", "sub": "browser"},
+    {"id": "be", "label": "App backend", "sub": "manage key"},
+    {"id": "vx", "label": "Vortex", "sub": "AgentsService"},
+    {"id": "db", "label": "Postgres"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "be", "label": "draft changed", "title": "The user picks CHAT and delivery stream, but leaves outputMode JSON", "note": "The form alone can't know that CHAT needs TEXT: that is a cross-field rule. So the editor asks Vortex, through its own backend (the browser never holds a Vortex key)."},
+    {"from": "be", "to": "vx", "label": "POST …/agents/mailmole.digest/validate", "title": "Validate the draft", "payload": {"kind": "CHAT", "outputMode": "JSON", "delivery": "stream", "description": "Writes a daily digest of important mail.", "instructions": "…", "outputSchema": {"type": "object"}, "fallbackOutput": {}}, "where": "registry.controller.ts:53"},
+    {"from": "vx", "to": "vx", "label": "zod pipe: shape OK", "title": "Shape check", "note": "Every field is known and every type is right. A shape error would stop here with a 400."},
+    {"from": "vx", "to": "db", "label": "lookups (tools, agents, callers)", "title": "prepare() reads, never writes", "note": "The validator resolves tool and agent references and callers (for the cycle and depth checks), then compares with the current revision.", "where": "agents.service.ts:108"},
+    {"from": "vx", "to": "be", "label": "200 valid:false", "kind": "return", "tone": "bad", "title": "Every problem, in one go", "payload": {"key": "mailmole.digest", "valid": false, "problems": ["delivery: \"stream\" needs outputMode TEXT", "outputMode: CHAT agents answer in text (outputMode TEXT)"], "outcome": "created", "document": "…"}},
+    {"from": "be", "to": "ui", "label": "show problems inline", "kind": "return", "title": "The editor marks the fields", "note": "Each problem starts with its path (`delivery:`, `outputMode:`), so the editor can put it next to the right field."},
+    {"divider": "user switches outputMode to TEXT"},
+    {"from": "be", "to": "vx", "label": "validate again", "title": "Fixed draft"},
+    {"from": "vx", "to": "be", "label": "200 valid:true, outcome created", "kind": "return", "tone": "good", "title": "Ready to save", "note": "`document` shows the normalized definition, for example `memory` filled with defaults `{maxTurns: 20, maxTokens: 12000, retentionDays: 30}`."},
+    {"from": "be", "to": "vx", "label": "PUT …/agents/mailmole.digest", "title": "Save", "note": "The same prepare(), then write(): a revision in one transaction."},
+    {"from": "vx", "to": "db", "label": "insert revision 1", "title": "Written", "tone": "good"}
+  ] }
+</script>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 4</span>The definition graph</h2>
+<p>A graph is <b>nodes</b> plus <b>edges</b>. Here there are four kinds of node and six kinds of edge, each one an existing row or foreign key:</p>
+<div class="table-wrap"><table>
+<tr><th>Edge</th><th>From → to</th><th>Comes from</th><th>Meaning</th></tr>
+<tr><td><code>has_input</code></td><td>agent → input</td><td><code>agent_inputs.agent_id</code></td><td>The agent receives this value.</td></tr>
+<tr><td><code>fetches</code></td><td>TOOL input → tool</td><td><code>agent_inputs.tool_id</code></td><td>Vortex calls this tool <em>before</em> the model, to fill the input (Phase 2).</td></tr>
+<tr><td><code>depends_on</code></td><td>TOOL input → input</td><td><code>"$from": "input.x"</code> in <code>argsMapping</code></td><td>The tool's arguments read that input, so it is resolved first.</td></tr>
+<tr><td><code>uses_tool</code></td><td>agent → tool</td><td><code>agent_tools</code></td><td>The <em>model</em> may call it (Phase 3), with <code>exposeAs</code>, <code>maxCalls</code> and <code>surface</code>.</td></tr>
+<tr><td><code>calls_agent</code></td><td>agent → agent</td><td><code>agent_calls</code></td><td>The model may run it as a sub-run (S2), with <code>exposeAs</code>, <code>maxCalls</code> and <code>surface</code>.</td></tr>
+<tr><td><code>hosted_by</code></td><td>tool → provider</td><td><code>tools.provider_id</code></td><td>Which app server answers the call.</td></tr>
+</table></div>
+<p>Node ids are readable and stable: <code>agent:mailmole.chat</code>, <code>input:mailmole.labeler#thread</code>, <code>tool:mailmole.threads.get</code>, <code>provider:mailmole</code>. A canvas can use them as keys and keep its layout across reloads.</p>
+
+<h3>Loading: one namespace, read with the relational API</h3>
+<figure class="code" data-file="src/modules/registry/services/graph.service.ts" data-start="29" data-lang="ts">
+<script type="text/x-code">
+  async graph(actor: Actor, q: GraphQuery = {}): Promise<DefinitionGraph> {
+    let ownerId: number | undefined;
+    if (actor.kind === 'client') ownerId = actor.clientId;
+    else if (q.client) {
+      const c = await this.clients.find(q.client);
+      if (!c) throw new NotFoundException({ code: 'CLIENT_NOT_FOUND', message: `No client "${q.client}"` });
+      ownerId = c.id;
+    }
+    const graph = buildGraph(await this.load(ownerId));
+    if (!q.agent && !q.tool) return graph;
+    const focus = q.agent ? nodeId.agent(q.agent) : nodeId.tool(q.tool!);
+    const focused = focusGraph(graph, focus);
+    // Unknown, or another client's (stubs aren't a focus): same 404 either way.
+    const node = graph.nodes.find((n) => n.id === focus);
+    if (!focused || !node || 'external' in node) {
+      throw new NotFoundException({ code: q.agent ? 'AGENT_NOT_FOUND' : 'TOOL_NOT_FOUND', message: `No ${q.agent ? 'agent' : 'tool'} "${q.agent ?? q.tool}"` });
+    }
+    return focused;
+  }
+</script>
+<ol class="notes">
+  <li data-line="31">An <b>app</b> always sees its own namespace only (its manage key decides). No query parameter can widen that.</li>
+  <li data-line="32">Only the admin may pick a client (<code>?client=</code>), or leave it out to see every client.</li>
+  <li data-line="37">Loading and building are separate. <code>load()</code> runs three Drizzle relational queries (providers, their tools, agents with inputs, tools and calls) and maps the rows to plain data. <code>buildGraph()</code> is a pure function, so it's unit-tested without a database.</li>
+  <li data-line="39">If both <code>agent</code> and <code>tool</code> are given, <code>agent</code> wins. That's simple and documented.</li>
+  <li data-line="43">Focusing on another client's agent returns the <b>same 404</b> as an unknown one. Vortex never confirms that a name exists in someone else's namespace (the same rule every route follows).</li>
+</ol>
+</figure>
+
+<h3>Building: nodes, edges, and warnings</h3>
+<figure class="code" data-file="src/modules/agents/definition/definition-graph.ts" data-start="29" data-lang="ts">
+<script type="text/x-code">
+  // Why a saved reference would fail at run time now (the validator checked it when it was saved).
+  const toolProblem = (key: string): string | null => {
+    const t = tools.get(key);
+    if (!t) return `tool "${key}" is not visible`;
+    if (!t.enabled) return `tool "${key}" is disabled`;
+    if (providers.get(t.provider)?.enabled === false) return `provider "${t.provider}" of tool "${key}" is disabled`;
+    return null;
+  };
+
+  for (const a of src.agents) {
+    const { inputs, tools: onDemand, calls, ...fields } = a;
+    const id = nodeId.agent(a.key);
+    nodes.set(id, { id, type: 'agent', ...fields });
+
+    for (const i of inputs) {
+      const iid = nodeId.input(a.key, i.name);
+      nodes.set(iid, { id: iid, type: 'input', agent: a.key, name: i.name, source: i.source, required: i.required, trust: i.trust, exposeToModel: i.exposeToModel, systemKey: i.systemKey, description: i.description });
+      edges.push({ from: id, to: iid, type: 'has_input' });
+      if (i.source !== 'TOOL' || !i.tool) continue;
+      if (!tools.has(i.tool)) external(nodes, 'tool', i.tool);
+      edges.push({ from: iid, to: nodeId.tool(i.tool), type: 'fetches' });
+      const why = toolProblem(i.tool);
+      if (why) warnings.push({ node: iid, message: `fetches ${why}` });
+      for (const dep of inputDeps(i.argsMapping ?? {})) edges.push({ from: iid, to: nodeId.input(a.key, dep), type: 'depends_on' });
+    }
+    for (const t of onDemand) {
+      if (!tools.has(t.tool)) external(nodes, 'tool', t.tool);
+      edges.push({ from: id, to: nodeId.tool(t.tool), type: 'uses_tool', exposeAs: t.exposeAs, maxCalls: t.maxCalls, ...(t.surface ? { surface: t.surface } : {}) });
+      const why = toolProblem(t.tool);
+      if (why) warnings.push({ node: id, message: `uses ${why}` });
+    }
+    for (const c of calls) {
+      const child = agents.get(c.agent);
+      if (!child) external(nodes, 'agent', c.agent);
+      edges.push({ from: id, to: nodeId.agent(c.agent), type: 'calls_agent', exposeAs: c.exposeAs, maxCalls: c.maxCalls, ...(c.surface ? { surface: c.surface } : {}) });
+      if (child && !child.enabled) warnings.push({ node: id, message: `calls agent "${c.agent}", which is disabled` });
+      else if (!child) warnings.push({ node: id, message: `calls agent "${c.agent}", which is not visible` });
+    }
+  }
+</script>
+<ol class="notes">
+  <li data-line="29"><b>Why warnings?</b> The validator checked every reference <em>when the agent was saved</em>. But a tool can be disabled later, and the agent row doesn't change. The graph is the first place that can say “this saved agent would now fail”.</li>
+  <li data-line="34">A tool is unusable if its provider is disabled, even when the tool itself is enabled. That's the same check the validator and the executor make.</li>
+  <li data-line="39">Destructuring separates the lists (inputs, tools, calls), which become nodes and edges, from the plain fields that become the agent node itself.</li>
+  <li data-line="47">Only TOOL inputs have outgoing edges; USER, DEFAULT and SYSTEM values don't depend on anything in the graph.</li>
+  <li data-line="48">If a referenced tool isn't in the loaded set (another client's, if sharing comes later), an <b>external stub</b> <code>{ id, type, key, external: true }</code> is added. The edge still has both ends, and nothing about the other client leaks.</li>
+  <li data-line="52"><code>inputDeps()</code> is the same helper the validator uses to order TOOL inputs (Phase 2's dependency layers). Here it turns each <code>$from: "input.threadId"</code> into a <code>depends_on</code> edge.</li>
+  <li data-line="56">On-demand edges carry how the model sees the tool (<code>exposeAs</code>), the per-run budget (<code>maxCalls</code>), and <code>surface</code> only when set. A canvas can label the arrow “search_mail ×3 → cards”.</li>
+  <li data-line="64">A disabled child agent makes every caller fail at that call, so the warning goes on the caller.</li>
+</ol>
+</figure>
+
+<h3>Focus: “what breaks if I change this?”</h3>
+<p>Edges point from the thing that <em>uses</em> to the thing that <em>is used</em> (agent → tool, tool → provider). So:</p>
+<ul>
+  <li>Follow edges <b>forward</b> from a node to find everything it <b>uses</b> (down to providers).</li>
+  <li>Follow edges <b>backward</b> to find everything that <b>uses it</b>. Those are the things a change can break.</li>
+</ul>
+<figure class="code" data-file="src/modules/agents/definition/definition-graph.ts" data-start="85" data-lang="ts">
+<script type="text/x-code">
+export function focusGraph(graph: DefinitionGraph, focus: string): DefinitionGraph | undefined {
+  if (!graph.nodes.some((n) => n.id === focus)) return undefined;
+  const walk = (next: (id: string) => string[]): Set<string> => {
+    const seen = new Set([focus]);
+    const queue = [focus];
+    while (queue.length) {
+      for (const n of next(queue.shift()!)) {
+        if (seen.has(n)) continue;
+        seen.add(n);
+        queue.push(n);
+      }
+    }
+    return seen;
+  };
+  const uses = walk((id) => graph.edges.filter((e) => e.from === id).map((e) => e.to));
+  const usedBy = walk((id) => graph.edges.filter((e) => e.to === id).map((e) => e.from));
+  const keep = new Set([...uses, ...usedBy]);
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const affectedAgents = [...usedBy]
+    .filter((id) => id !== focus && byId.get(id)?.type === 'agent')
+    .map((id) => (byId.get(id) as { key: string }).key)
+    .sort();
+</script>
+<ol class="notes">
+  <li data-line="87"><code>walk</code> is a plain breadth-first search. <code>next</code> says which way to go, so one function serves both directions.</li>
+  <li data-line="92"><code>seen</code> stops it revisiting nodes. Agent calls have no cycles (S2 forbids them), but two agents can share a tool, so the same node is reachable twice. Without this check it would be queued twice.</li>
+  <li data-line="99">Forward: <code>e.from === id</code>, then go to <code>e.to</code>.</li>
+  <li data-line="100">Backward: <code>e.to === id</code>, then go to <code>e.from</code>. From a tool, this finds the TOOL inputs that fetch it, then their agents (via <code>has_input</code>), then the agents calling those (via <code>calls_agent</code>), up to the top.</li>
+  <li data-line="101">The result keeps both sets. Siblings are dropped: if <code>chat</code> uses <code>threads.get</code> and also <code>search</code>, focusing on <code>threads.get</code> doesn't show <code>search</code>, because it isn't on any path through the focus.</li>
+  <li data-line="103"><code>affectedAgents</code>: every <b>agent</b> found walking backward, sorted. It's the list an editor shows before you disable or change something.</li>
+</ol>
+</figure>
+
+<div class="flow">
+<script type="application/json">
+{ "title": "Focus on a tool: who is affected?",
+  "subtitle": "GET /v1/registry/graph?tool=mailmole.threads.get, walking edges backward",
+  "intro": "A small piece of MailMole's real graph. `mail-qa` uses the tool on demand; `reply-suggester` fetches it into an input; `s3-demo` calls `reply-suggester`.",
+  "lanes": [
+    {"id": "chat", "label": "s3-demo", "sub": "CHAT agent"},
+    {"id": "sug", "label": "reply-suggester", "sub": "TASK agent"},
+    {"id": "inp", "label": "input #thread", "sub": "source TOOL"},
+    {"id": "tool", "label": "threads.get", "sub": "tool (focus)"},
+    {"id": "prov", "label": "mailmole", "sub": "provider"}
+  ],
+  "steps": [
+    {"from": "tool", "to": "prov", "label": "forward: hosted_by", "title": "What the tool uses", "note": "Walking forward from the focus reaches its provider. That's kept, so the canvas can show where the call goes.", "tone": "good"},
+    {"from": "inp", "to": "tool", "label": "backward: fetches", "title": "Who uses the tool?", "note": "The edge `input:mailmole.reply-suggester#thread → tool` points at the focus. Walking it backward reaches the input.", "kind": "return"},
+    {"from": "sug", "to": "inp", "label": "backward: has_input", "title": "Whose input is it?", "note": "Backward again, to the agent that owns the input. `reply-suggester` is affected.", "kind": "return"},
+    {"from": "chat", "to": "sug", "label": "backward: calls_agent", "title": "Who calls that agent?", "note": "`s3-demo` (and `s2-demo`) call `reply-suggester`. If the tool breaks, their `suggest_replies` call fails too, so they are affected even though they never call the tool directly.", "kind": "return"},
+    {"from": "chat", "to": "chat", "label": "no callers: stop", "title": "Nothing calls a CHAT agent", "note": "S3 rule: CHAT agents can't be called, so the walk ends here."},
+    {"from": "tool", "to": "tool", "label": "affectedAgents (9)", "title": "Live result on MailMole's real definitions (2026-11-25)", "tone": "good", "payload": {"node": "tool:mailmole.threads.get", "affectedAgents": ["mailmole.mail-qa", "mailmole.quick-reply", "mailmole.reply-generator", "mailmole.reply-rephraser", "mailmole.reply-suggester", "mailmole.s2-demo", "mailmole.s3-demo", "mailmole.thread-labeler", "mailmole.thread-summarizer"]}}
+  ] }
+</script>
+</div>
+
+<h3>Try it: MailMole's real graph</h3>
+<p>This is the structure Vortex returned for the <code>mailmole</code> namespace on 2026-11-25: 11 agents, 21 inputs, 2 tools, 1 provider and 43 edges. Only ids and types are included, no descriptions or settings. Click any node to run the same forward and backward walk as <code>focusGraph</code>.</p>
+<div class="gx" id="gx">
+  <div class="list" id="gx-list"></div>
+  <div class="out" id="gx-out"><p class="muted">Pick a node on the left.</p></div>
+</div>
+<p class="legend small"><span style="background:var(--good-soft)">uses (forward)</span><span style="background:var(--warn-soft)">used by (backward): affected</span></p>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 5</span>The whole thing end to end</h2>
+<div class="flow">
+<script type="application/json">
+{ "title": "The future editor opens an agent",
+  "subtitle": "three read-only calls, nothing written until Save",
+  "lanes": [
+    {"id": "ui", "label": "Vortex frontend"},
+    {"id": "vx", "label": "Vortex API"},
+    {"id": "code", "label": "zod / validator", "sub": "in-process"},
+    {"id": "db", "label": "Postgres"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "vx", "label": "GET /v1/schema/agent-definition", "title": "1. Learn the shape", "note": "Once per session (cache by `version`). Any key works: there is nothing secret in it."},
+    {"from": "vx", "to": "code", "label": "z.toJSONSchema(agentBody)", "title": "Generated (cached)", "where": "definition-schema.ts:48"},
+    {"from": "vx", "to": "ui", "label": "schema + rules + providers", "kind": "return", "title": "Build the form", "note": "Fields, enums as dropdowns, ranges as number limits, descriptions as help text, `providers` for the pin dropdown, CHAT greyed out if `chatAvailable` is false."},
+    {"from": "ui", "to": "vx", "label": "GET /v1/admin/graph?agent=mailmole.s3-demo", "title": "2. Draw the canvas", "note": "The agent, its inputs, tools and called agents down to providers, plus anything that calls it (nothing, for a CHAT agent)."},
+    {"from": "vx", "to": "db", "label": "3 relational queries", "title": "load()", "where": "graph.service.ts:49"},
+    {"from": "vx", "to": "ui", "label": "nodes, edges, warnings, focus", "kind": "return", "title": "Boxes and arrows", "note": "Warnings mark boxes that would fail now (for example, a tool disabled after the agent was saved)."},
+    {"from": "ui", "to": "vx", "label": "POST …/validate (as the user edits)", "title": "3. Check drafts", "note": "The real rules, and nothing is written."},
+    {"from": "vx", "to": "ui", "label": "{ valid, problems, document }", "kind": "return", "title": "Inline errors"},
+    {"from": "ui", "to": "vx", "label": "PUT …/agents/:key", "title": "4. Save", "note": "A normal save (S5 didn't change it): a new revision, or `unchanged`.", "tone": "good"}
+  ] }
+</script>
+</div>
+
+<h2>Trade-offs and limits</h2>
+<ul>
+  <li><b>The rules list is text, not code.</b> <code>DEFINITION_RULES</code> describes the validator, but nothing forces it to stay in step, and a new rule could be added without a line here. That's acceptable because the validate route <em>is</em> the validator; the list is help text. If it ever matters, each validator message could carry a rule id.</li>
+  <li><b>Pattern hints aren't enforced by the schema user.</b> An editor that ignores them still gets told by validate, so no rule is ever skipped.</li>
+  <li><b>The graph shows the current revision only.</b> It reads the relation tables, which mirror the latest save. Older revisions live in snapshots; a “graph at revision N” would build from a snapshot. Not needed yet.</li>
+  <li><b>Whole-namespace load.</b> <code>load()</code> reads every agent of the namespace, and a focus filters in memory. With tens of agents per app that's a few small queries. At thousands it would need a recursive query or caching; Drizzle has no recursive CTE builder, and our rule is no raw SQL.</li>
+  <li><b>Validate is a full validation.</b> It does DB lookups (tools, agents, callers) on every call. An editor should debounce, for example calling it 300–500 ms after typing stops.</li>
+  <li><b>Not an editor.</b> S5 is the API that an editor reads. The forms and canvas are the Vortex frontend step.</li>
+</ul>
+
+<h2>Related concepts</h2>
+<div class="table-wrap"><table>
+<tr><th></th><th>What it answers</th><th>Who calls it</th></tr>
+<tr><td><code>/v1/catalog</code> (Phase 1.5)</td><td>What may this app <em>use</em> right now (enabled tools and agents, with schemas)?</td><td>An app at run time</td></tr>
+<tr><td><code>/v1/schema/agent-definition</code></td><td>What may a definition <em>contain</em>?</td><td>An editor building forms</td></tr>
+<tr><td><code>…/agents/:key/validate</code></td><td>Is <em>this</em> draft valid, and what would be stored?</td><td>An editor while editing</td></tr>
+<tr><td><code>PUT …/apply?plan=1</code></td><td>What would a whole manifest change?</td><td>A deploy script</td></tr>
+<tr><td><code>…/graph</code></td><td>How is everything connected, and what depends on X?</td><td>An editor's canvas, impact checks</td></tr>
+<tr><td><code>agents/:key</code> <code>asCallable</code> (S2)</td><td>What does a <em>calling model</em> see for this agent?</td><td>A human checking descriptions</td></tr>
+</table></div>
+<p><b>JSON Schema vs zod:</b> zod is TypeScript code that validates inside our server. JSON Schema is a <em>data format</em> for describing JSON that any language can read (Ajv in JS; form libraries like react-jsonschema-form render it). We keep zod as the source and publish JSON Schema as the portable copy.</p>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>Why generate the schema from zod instead of writing a JSON Schema file?</summary><div>Two hand-written copies of the same rules drift apart. The day someone adds a field to the DTO and forgets the JSON file, the editor stops offering it. Generating from <code>agentBody</code> makes them the same object, and a unit test checks that the property lists match.</div></details>
+<details class="check"><summary>Why <code>io: 'input'</code>?</summary><div>The input side describes what a client <em>sends</em>: fields with defaults are optional. The output side describes the parsed result, where defaults are filled in and those fields are always present. An editor helps the user write what they send.</div></details>
+<details class="check"><summary>Why does validate return 200 when the draft is invalid?</summary><div>For an editor, an invalid draft is the normal state while someone is typing, not a failed request. <code>valid</code> and <code>problems</code> carry the answer. A save keeps its 422 because there the write really failed.</div></details>
+<details class="check"><summary>You disable the tool <code>mailmole.threads.get</code>. What does the graph show, and why can't the validator catch it?</summary><div>The validator only runs when an agent is <em>saved</em>, and disabling a tool doesn't re-save the agents that use it. The graph then shows warnings like <code>fetches tool "mailmole.threads.get" is disabled</code> on each TOOL input that fetches it, and <code>uses …</code> on agents calling it on demand. <code>?tool=mailmole.threads.get</code> lists the 9 affected agents.</div></details>
+<details class="check"><summary>Why are <code>s2-demo</code> and <code>s3-demo</code> affected by <code>threads.get</code> though they never fetch it?</summary><div>They call <code>reply-suggester</code> (a <code>calls_agent</code> edge), which fetches the thread. The backward walk goes tool → input → reply-suggester → its callers. (They also use <code>threads.search</code>, but that's a different tool.)</div></details>
+<details class="check"><summary>Why does focusing on another client's agent give 404, not 403?</summary><div>A 403 would confirm that the name exists. Every Vortex route treats other clients' resources as nonexistent.</div></details>
+
+<h2>Decisions</h2>
+<div class="callout decision"><span class="t">Made while building (2026-11-25)</span><ul>
+  <li>No new tables and no migration: the graph is read from the relation tables the runtime already uses.</li>
+  <li>The schema is generated from the request zod schema; field docs moved from JSDoc into <code>.meta()</code>.</li>
+  <li>Patterns are editor hints in the schema, enforced only by the validator (so all problems are reported together).</li>
+  <li>Validate returns 200 with problems; a save keeps 422.</li>
+  <li>The graph holds no instructions, URLs or secret refs; out-of-namespace references are <code>external</code> stubs; a foreign focus is 404.</li>
+  <li>Admin gets the same three APIs, plus <code>?client=</code> on the graph.</li>
+</ul></div>
+
+<h2>Where to read more</h2>
+<ul>
+  <li><code>docs/api.md</code> § Editors: schema, validate, graph (S5)</li>
+  <li><a href="../../plans/stream-agents.md">plans/stream-agents.md</a> § S5</li>
+  <li><code>src/modules/agents/definition/definition-schema.ts</code>, <code>definition-graph.ts</code>, <code>src/modules/registry/services/graph.service.ts</code></li>
+  <li>Tests: <code>src/modules/agents/__tests__/definition-schema.spec.ts</code>, <code>definition-graph.spec.ts</code>, <code>__tests__/definitions.e2e-spec.ts</code></li>
+  <li>Earlier chapters: <a href="04-phase2-agents.html">Phase 2</a> (validator, TOOL inputs), <a href="09-s2-agent-calls.html">S2</a> (calls, depth), <a href="11-s4-artifacts.html">S4</a> (surface)</li>
+</ul>
+
+</main>
+<script>
+// MailMole's definition graph as returned on 2026-11-25 (ids and types only).
+const MM_GRAPH = {"nodes":[{"id":"agent:mailmole.category-summarizer","type":"agent","kind":"TASK","out":"TEXT"},{"id":"agent:mailmole.daily-brief","type":"agent","kind":"TASK","out":"JSON"},{"id":"agent:mailmole.mail-qa","type":"agent","kind":"TASK","out":"TEXT"},{"id":"agent:mailmole.quick-reply","type":"agent","kind":"TASK","out":"TEXT"},{"id":"agent:mailmole.reply-generator","type":"agent","kind":"TASK","out":"TEXT"},{"id":"agent:mailmole.reply-rephraser","type":"agent","kind":"TASK","out":"TEXT"},{"id":"agent:mailmole.reply-suggester","type":"agent","kind":"TASK","out":"JSON"},{"id":"agent:mailmole.s2-demo","type":"agent","kind":"TASK","out":"TEXT"},{"id":"agent:mailmole.s3-demo","type":"agent","kind":"CHAT","out":"TEXT"},{"id":"agent:mailmole.thread-labeler","type":"agent","kind":"TASK","out":"JSON"},{"id":"agent:mailmole.thread-summarizer","type":"agent","kind":"TASK","out":"TEXT"},{"id":"input:mailmole.category-summarizer#category","type":"input","source":"USER"},{"id":"input:mailmole.category-summarizer#threads","type":"input","source":"USER"},{"id":"input:mailmole.daily-brief#threads","type":"input","source":"USER"},{"id":"input:mailmole.mail-qa#question","type":"input","source":"USER"},{"id":"input:mailmole.mail-qa#today","type":"input","source":"SYSTEM"},{"id":"input:mailmole.quick-reply#thread","type":"input","source":"TOOL"},{"id":"input:mailmole.quick-reply#threadId","type":"input","source":"USER"},{"id":"input:mailmole.reply-generator#thread","type":"input","source":"TOOL"},{"id":"input:mailmole.reply-generator#threadId","type":"input","source":"USER"},{"id":"input:mailmole.reply-rephraser#draft","type":"input","source":"USER"},{"id":"input:mailmole.reply-rephraser#thread","type":"input","source":"TOOL"},{"id":"input:mailmole.reply-rephraser#threadId","type":"input","source":"USER"},{"id":"input:mailmole.reply-suggester#thread","type":"input","source":"TOOL"},{"id":"input:mailmole.reply-suggester#threadId","type":"input","source":"USER"},{"id":"input:mailmole.s2-demo#question","type":"input","source":"USER"},{"id":"input:mailmole.thread-labeler#chips","type":"input","source":"DEFAULT"},{"id":"input:mailmole.thread-labeler#labels","type":"input","source":"DEFAULT"},{"id":"input:mailmole.thread-labeler#thread","type":"input","source":"TOOL"},{"id":"input:mailmole.thread-labeler#threadId","type":"input","source":"USER"},{"id":"input:mailmole.thread-summarizer#thread","type":"input","source":"TOOL"},{"id":"input:mailmole.thread-summarizer#threadId","type":"input","source":"USER"},{"id":"provider:mailmole","type":"provider","kind":"http"},{"id":"tool:mailmole.threads.get","type":"tool"},{"id":"tool:mailmole.threads.search","type":"tool"}],"edges":[{"f":"agent:mailmole.category-summarizer","t":"input:mailmole.category-summarizer#category","y":"has_input"},{"f":"agent:mailmole.category-summarizer","t":"input:mailmole.category-summarizer#threads","y":"has_input"},{"f":"agent:mailmole.daily-brief","t":"input:mailmole.daily-brief#threads","y":"has_input"},{"f":"agent:mailmole.mail-qa","t":"input:mailmole.mail-qa#question","y":"has_input"},{"f":"agent:mailmole.mail-qa","t":"input:mailmole.mail-qa#today","y":"has_input"},{"f":"agent:mailmole.mail-qa","t":"tool:mailmole.threads.get","y":"uses_tool","as":"read_thread"},{"f":"agent:mailmole.mail-qa","t":"tool:mailmole.threads.search","y":"uses_tool","as":"search_mail"},{"f":"agent:mailmole.quick-reply","t":"input:mailmole.quick-reply#thread","y":"has_input"},{"f":"agent:mailmole.quick-reply","t":"input:mailmole.quick-reply#threadId","y":"has_input"},{"f":"agent:mailmole.reply-generator","t":"input:mailmole.reply-generator#thread","y":"has_input"},{"f":"agent:mailmole.reply-generator","t":"input:mailmole.reply-generator#threadId","y":"has_input"},{"f":"agent:mailmole.reply-rephraser","t":"input:mailmole.reply-rephraser#draft","y":"has_input"},{"f":"agent:mailmole.reply-rephraser","t":"input:mailmole.reply-rephraser#thread","y":"has_input"},{"f":"agent:mailmole.reply-rephraser","t":"input:mailmole.reply-rephraser#threadId","y":"has_input"},{"f":"agent:mailmole.reply-suggester","t":"input:mailmole.reply-suggester#thread","y":"has_input"},{"f":"agent:mailmole.reply-suggester","t":"input:mailmole.reply-suggester#threadId","y":"has_input"},{"f":"agent:mailmole.s2-demo","t":"agent:mailmole.reply-suggester","y":"calls_agent","as":"suggest_replies"},{"f":"agent:mailmole.s2-demo","t":"agent:mailmole.thread-summarizer","y":"calls_agent","as":"summarize_thread"},{"f":"agent:mailmole.s2-demo","t":"input:mailmole.s2-demo#question","y":"has_input"},{"f":"agent:mailmole.s2-demo","t":"tool:mailmole.threads.search","y":"uses_tool","as":"search_mail"},{"f":"agent:mailmole.s3-demo","t":"agent:mailmole.reply-suggester","y":"calls_agent","as":"suggest_replies","s":"mailmole.reply-options"},{"f":"agent:mailmole.s3-demo","t":"agent:mailmole.thread-summarizer","y":"calls_agent","as":"summarize_thread"},{"f":"agent:mailmole.s3-demo","t":"tool:mailmole.threads.search","y":"uses_tool","as":"search_mail","s":"mailmole.threads"},{"f":"agent:mailmole.thread-labeler","t":"input:mailmole.thread-labeler#chips","y":"has_input"},{"f":"agent:mailmole.thread-labeler","t":"input:mailmole.thread-labeler#labels","y":"has_input"},{"f":"agent:mailmole.thread-labeler","t":"input:mailmole.thread-labeler#thread","y":"has_input"},{"f":"agent:mailmole.thread-labeler","t":"input:mailmole.thread-labeler#threadId","y":"has_input"},{"f":"agent:mailmole.thread-summarizer","t":"input:mailmole.thread-summarizer#thread","y":"has_input"},{"f":"agent:mailmole.thread-summarizer","t":"input:mailmole.thread-summarizer#threadId","y":"has_input"},{"f":"input:mailmole.quick-reply#thread","t":"input:mailmole.quick-reply#threadId","y":"depends_on"},{"f":"input:mailmole.quick-reply#thread","t":"tool:mailmole.threads.get","y":"fetches"},{"f":"input:mailmole.reply-generator#thread","t":"input:mailmole.reply-generator#threadId","y":"depends_on"},{"f":"input:mailmole.reply-generator#thread","t":"tool:mailmole.threads.get","y":"fetches"},{"f":"input:mailmole.reply-rephraser#thread","t":"input:mailmole.reply-rephraser#threadId","y":"depends_on"},{"f":"input:mailmole.reply-rephraser#thread","t":"tool:mailmole.threads.get","y":"fetches"},{"f":"input:mailmole.reply-suggester#thread","t":"input:mailmole.reply-suggester#threadId","y":"depends_on"},{"f":"input:mailmole.reply-suggester#thread","t":"tool:mailmole.threads.get","y":"fetches"},{"f":"input:mailmole.thread-labeler#thread","t":"input:mailmole.thread-labeler#threadId","y":"depends_on"},{"f":"input:mailmole.thread-labeler#thread","t":"tool:mailmole.threads.get","y":"fetches"},{"f":"input:mailmole.thread-summarizer#thread","t":"input:mailmole.thread-summarizer#threadId","y":"depends_on"},{"f":"input:mailmole.thread-summarizer#thread","t":"tool:mailmole.threads.get","y":"fetches"},{"f":"tool:mailmole.threads.get","t":"provider:mailmole","y":"hosted_by"},{"f":"tool:mailmole.threads.search","t":"provider:mailmole","y":"hosted_by"}]};
+document.addEventListener('DOMContentLoaded', () => {
+  const list = document.getElementById('gx-list'), out = document.getElementById('gx-out');
+  const nodes = MM_GRAPH.nodes, edges = MM_GRAPH.edges;
+  const label = (id) => id.replace(/^[a-z]+:/, '').replace('mailmole.', '');
+  const walk = (start, next) => { const seen = new Set([start]), q = [start]; while (q.length) for (const n of next(q.shift())) if (!seen.has(n)) { seen.add(n); q.push(n); } return seen; };
+  const groups = [['agent', 'Agents'], ['input', 'Inputs'], ['tool', 'Tools'], ['provider', 'Providers']];
+  const buttons = new Map();
+  for (const [type, title] of groups) {
+    const g = document.createElement('div'); g.className = 'grp'; g.textContent = title; list.appendChild(g);
+    for (const n of nodes.filter((x) => x.type === type)) {
+      const b = document.createElement('button');
+      b.textContent = label(n.id) + (n.kind ? ` · ${n.kind}/${n.out}` : n.source ? ` · ${n.source}` : '');
+      b.onclick = () => pick(n.id); list.appendChild(b); buttons.set(n.id, b);
+    }
+  }
+  function pick(id) {
+    const uses = walk(id, (x) => edges.filter((e) => e.f === x).map((e) => e.t));
+    const usedBy = walk(id, (x) => edges.filter((e) => e.t === x).map((e) => e.f));
+    for (const [nid, b] of buttons) { b.className = nid === id ? 'on' : usedBy.has(nid) ? 'usedby' : uses.has(nid) ? 'used' : ''; }
+    const type = (x) => nodes.find((n) => n.id === x)?.type;
+    const affected = [...usedBy].filter((x) => x !== id && type(x) === 'agent').map(label).sort();
+    const direct = edges.filter((e) => e.f === id).map((e) => `<li><code>${e.y}</code> → ${label(e.t)}${e.as ? ` (as <code>${e.as}</code>)` : ''}${e.s ? ` · surface <code>${e.s}</code>` : ''}</li>`).join('');
+    const into = edges.filter((e) => e.t === id).map((e) => `<li>${label(e.f)} <code>${e.y}</code> →</li>`).join('');
+    out.innerHTML = `<p><b><code>${id}</code></b></p>` +
+      `<p class="small muted">Edges out (what it uses directly)</p><ul>${direct || '<li class="muted">none</li>'}</ul>` +
+      `<p class="small muted">Edges in (what uses it directly)</p><ul>${into || '<li class="muted">none</li>'}</ul>` +
+      `<p><b>affectedAgents</b> (${affected.length}): ${affected.length ? affected.map((a) => `<code>${a}</code>`).join(', ') : '<span class="muted">none: nothing reaches it</span>'}</p>`;
+  }
+  pick('tool:mailmole.threads.get');
+});
+</script>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

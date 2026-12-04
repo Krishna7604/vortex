@@ -1,0 +1,931 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phase 1.5 Any App · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<body data-chapter="03-phase1_5">
+<main class="content">
+
+<div class="eyebrow">Chapter 03 · v1: agents with tools · Phase 1.5</div>
+<h1>Any app: one center, many clients</h1>
+<p class="lede">Vortex stopped knowing about “MailMole and ExProf”. Any app is now a <b>client</b> with its own namespace, its own scoped keys, its own encrypted secrets and its own manifest, and one set of rules applies to all of them.</p>
+<div class="meta">
+  <span class="chip good">Built 2026-11-21</span>
+  <span class="chip">59 unit · 44 e2e passing</span>
+  <span class="chip">migrations 0002 + 0003</span>
+  <span class="chip accent">plans/platform-generalization.md</span>
+</div>
+
+<div class="ask">
+  <p>“dont just think for the mailmole or exprof think it for common, my view is to make this common so that i can use it in mulitple places  with one center point”</p>
+  <p class="small muted" style="font-style:normal">2026-11-21, after Phase 1 (tools) was built. The plan was written and slotted in as <b>Phase 1.5</b>, before agents. You approved it with “go with next”.</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was built</h2>
+<div class="built">
+  <div><b>Clients + keys in the database</b><p>Apps are rows in <code>clients</code>, created through the admin API. No <code>CLIENT_KEYS</code> env, no redeploy to add app #3.</p></div>
+  <div><b>Scoped keys</b><p><code>run</code> (run agents) and <code>manage</code> (own namespace only). Revocable one by one, optional expiry, <code>last_used_at</code>.</p></div>
+  <div><b>Secrets per client</b><p>An app stores its own signing secret (<code>db:tool-signing</code>), AES-256-GCM, bound to its owner and name. Write-only.</p></div>
+  <div><b>Manifests</b><p><code>vortex.manifest.json</code> in each app repo. Apply validates everything, shows a diff (<code>--plan</code>), writes in one transaction, never deletes.</p></div>
+  <div><b>One AccessPolicy</b><p>The only place that decides who may use which tool. Used by the executor, the agent validator and the catalog.</p></div>
+  <div><b>Provider kinds + adapters</b><p><code>kind</code> column and a <code>ToolAdapter</code> interface. Only <code>http</code> has an adapter; MCP/REST/built-in can be added without touching the checks.</p></div>
+  <div><b>Catalog</b><p><code>GET /v1/catalog</code>: the tools and agents this key may use, with schemas.</p></div>
+  <div><b>tools.scope</b><p><code>user</code> or <code>service</code>: the groundwork for sharing tools across apps safely, later.</p></div>
+</div>
+<div class="stats">
+  <div class="stat"><b>59 + 44</b><span>unit + e2e tests (MailMole: 102)</span></div>
+  <div class="stat"><b>3</b><span>migration steps: expand → backfill → contract</span></div>
+  <div class="stat"><b>0</b><span>keys or rows lost in the move</span></div>
+  <div class="stat"><b>30 s</b><span>key cache: revocation delay on other instances</span></div>
+</div>
+
+<h3>Checked live against your real mail data</h3>
+<div class="table-wrap"><table>
+  <tr><th>Call</th><th>Result</th><th>What it proves</th></tr>
+  <tr><td>Thread 1147 (as MailMole)</td><td><span class="chip good">returned</span></td><td>The signing secret now comes from a <code>db:</code> secret and still verifies on MailMole’s side</td></tr>
+  <tr><td>Restricted thread 151</td><td><code>RESTRICTED</code></td><td>MailMole’s privacy filter still runs, unchanged</td></tr>
+  <tr><td>Same tool, called as ExProf</td><td><code>TOOL_FORBIDDEN</code></td><td><code>AccessPolicy</code> stops it before any HTTP call</td></tr>
+  <tr><td>Each app’s <code>GET /v1/catalog</code></td><td>only its own tools</td><td>Namespaces are isolated</td></tr>
+  <tr><td>MailMole manifest <code>--plan</code>, then apply twice</td><td>1 change, then 0</td><td>The only diff was <code>secretRef</code> moving from <code>env:</code> to <code>db:</code>; the second apply was a no-op (idempotent)</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 1</span>The problem: five hidden “two apps” assumptions</h2>
+<p>The code had no MailMole logic; the names only appeared in comments. But five built-in assumptions meant a third app would need code changes, a redeploy, or the all-powerful admin key. The audit (plan §2):</p>
+
+<div class="table-wrap"><table>
+  <tr><th>#</th><th>Before</th><th>Why it blocks a shared hub</th><th>Change</th></tr>
+  <tr><td>G1</td><td>Clients in env: <code>CLIENT_KEYS=mailmole:&lt;sha256&gt;,exprof:&lt;sha256&gt;</code></td><td>App #3 = redeploy. Keys can’t expire or be revoked one at a time.</td><td>Clients + API keys in the database, managed through the admin API</td></tr>
+  <tr><td>G2</td><td>One global admin key</td><td>Every app team needs the all-powerful key to register its own tools</td><td>Scoped keys: <code>run</code>, and <code>manage</code> for its <b>own namespace only</b></td></tr>
+  <tr><td>G3</td><td>A tool can only be used by its owner</td><td>No shared tools (company directory, weather API)</td><td>Grants + platform providers, decided in one <code>AccessPolicy</code> (sharing itself comes later)</td></tr>
+  <tr><td>G4</td><td>Every provider must speak the Vortex HTTP contract</td><td>MCP servers, third-party APIs and simple utilities can’t be tools</td><td>Provider <code>kind</code> (<code>http</code>, <code>builtin</code>, <code>mcp</code>, <code>rest</code>, <code>agent</code>) + one adapter each</td></tr>
+  <tr><td>G5</td><td>A provider’s secret = an env var name in Vortex</td><td>Each new provider needs a Vortex redeploy</td><td><code>secret_ref</code>: <code>env:</code> (admin) or <code>db:</code> (encrypted, set through the API)</td></tr>
+  <tr><td>G6</td><td>Subject is a bare string, implicitly “the provider’s own user”</td><td>With sharing, <code>user:42</code> from app A would be read as app B’s user 42: <b>a data leak</b></td><td><code>tools.scope: user | service</code>; cross-app user tools need subject links</td></tr>
+</table></div>
+<p class="small muted">The plan lists ten (G1–G10); the rest are the provider kit (G7), manifests (G8), the catalog (G9) and per-client budgets (G10).</p>
+
+<div class="tabs">
+  <section data-tab="Before: two known apps">
+    <pre class="plain">.env
+  CLIENT_KEYS=mailmole:&lt;sha256&gt;,exprof:&lt;sha256&gt;   ← add app #3 = edit env + redeploy
+  ADMIN_KEY_HASH=…                              ← every team needs this to register tools
+  TOOLS_SECRET_MAILMOLE=…                       ← each provider's secret = a Vortex env var
+
+scripts/seed-mailmole-tools.sh                  ← one-off, app-specific registration</pre>
+  </section>
+  <section data-tab="After: N clients">
+    <pre class="plain">Postgres
+  clients           mailmole, exprof, acme, …   ← PUT /v1/admin/clients/:key
+  client_api_keys   sha256 only, scopes run|manage, expiry, revoked_at, last_used_at
+  secrets           (owner, name) → AES-256-GCM ciphertext   ← PUT /v1/registry/secrets/:name
+
+each app repo
+  vortex.manifest.json  → PUT /v1/registry/apply (?plan=1)   ← reviewable, idempotent
+
+.env keeps only: ADMIN_KEY_HASH, SECRETS_ENCRYPTION_KEY, LLM keys</pre>
+  </section>
+</div>
+
+<h2><span class="part">Part 1</span>The mental model: one center, many namespaces</h2>
+<p>Every app can play two roles: a <b>consumer</b> (it runs agents) and a <b>tool provider</b> (it exposes its data as tools). “One center” means one registry, one runtime and one place for keys, budgets and audit. It does <b>not</b> mean one person editing everything: each app manages its own namespace with its own key, and Vortex enforces the same rules for all of them.</p>
+
+<div class="map" data-hint="Click any box. Green outline = new in Phase 1.5.">
+  <div class="map-grid">
+    <div class="map-label">Apps (clients)</div>
+    <div class="map-row">
+      <button class="node app">MailMole<small>client “mailmole”</small><span class="info"><p>Consumer <b>and</b> provider. Owns everything named <code>mailmole.*</code> (agents, tools) and <code>mailmole</code> / <code>mailmole-*</code> (providers). Holds a run-only key in its backend and a manage key for applying its manifest.</p></span></button>
+      <button class="node app">ExProf<small>client “exprof”</small><span class="info"><p>Another client. Its catalog shows only its own tools. Calling <code>mailmole.threads.get</code> returns <code>TOOL_FORBIDDEN</code> before any HTTP call.</p></span></button>
+      <button class="node app new">App #3<small>e.g. “acme”</small><span class="info"><p>Onboarded with two admin calls (create client, issue key). Everything else (secret, providers, tools, agents) it does itself with its own <code>manage</code> key. No Vortex redeploy.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ Bearer vx_&lt;prefix&gt;_&lt;secret&gt; (scoped)</div>
+    <div class="map-label">Vortex control plane</div>
+    <div class="map-row">
+      <button class="node core new">ClientAuthGuard<small>key → client + scopes</small><span class="info"><p>Hashes the bearer key, looks it up (30 s cache), rejects revoked/expired (401), suspended clients (403 <code>CLIENT_SUSPENDED</code>), missing scope (403 <code>SCOPE_REQUIRED</code>). Sets <code>req.vortexClient</code>.</p></span></button>
+      <button class="node core new">RegistryService<small>one set of rules</small><span class="info"><p>All provider/tool rules live here, used by both the apps’ <code>/v1/registry/*</code> routes and the admin’s <code>/v1/admin/*</code> routes. Namespace check, base URL rules, secret_ref rules, immutable owners.</p></span></button>
+      <button class="node core new">ManifestService<small>validate all → diff → 1 tx</small><span class="info"><p>Applies a whole <code>vortex.manifest.json</code>: same rules as single upserts, every problem reported at once, then one transaction. Never deletes; lists <code>notInManifest</code>.</p></span></button>
+      <button class="node core new">AccessPolicy<small>who may use what</small><span class="info"><p>Today: owner only. Grants (sharing) will be added here, and only together with subject links.</p></span></button>
+    </div>
+    <div class="map-arrow">▼</div>
+    <div class="map-row">
+      <button class="node store new">clients · client_api_keys<small>sha256 only</small><span class="info"><p>The plaintext key is shown once when issued. Only its sha256 and a 10-hex-char prefix (for lists and revocation) are stored.</p></span></button>
+      <button class="node store new">secrets<small>AES-256-GCM, AAD owner:name</small><span class="info"><p>Ciphertext, iv and tag in base64. The AAD binds each row to <code>&lt;ownerClientId&gt;:&lt;name&gt;</code>, so a row copied to another app won’t decrypt.</p></span></button>
+      <button class="node store">tool_providers · tools<small>+ owner FK, kind, secret_ref, scope</small><span class="info"><p><code>owner_client_id</code> replaced the old <code>client_key</code> text column; <code>secret_ref</code> replaced <code>secret_env_var</code>; <code>kind</code> and <code>tools.scope</code> are new.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ execution plane (unchanged checks, adapter per kind)</div>
+    <div class="map-row">
+      <button class="node core">ToolExecutor<small>access → args → adapter → result</small><span class="info"><p>The one path to any tool. The HTTP logic moved into <code>HttpToolAdapter</code>; the executor keeps access, validation, retries and size limits for every kind.</p></span></button>
+      <button class="node ext">App tool servers<small>HMAC-signed POST</small><span class="info"><p>e.g. MailMole’s <code>/api/internal/agent-tools</code>. Verifies the signature with the same secret the app stored in Vortex.</p></span></button>
+    </div>
+  </div>
+</div>
+
+<div class="callout"><span class="t">Vocabulary</span><b>Client</b> = an app using Vortex; its key (<code>mailmole</code>) is its <b>namespace</b>. <b>Agent</b> keys are <code>&lt;client&gt;.&lt;name&gt;</code>, <b>provider</b> keys are <code>&lt;client&gt;</code> or <code>&lt;client&gt;-&lt;name&gt;</code>, <b>tool</b> keys are <code>&lt;provider&gt;.&lt;name&gt;</code>. Ownership is read straight from the key.</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 2</span>Clients and scoped API keys</h2>
+<p>A key is a random string shown once. Vortex keeps only its sha256 hash, so a database leak doesn’t leak usable keys. Each key carries <b>scopes</b>: <code>run</code> for an app’s backend (run agents, read the catalog) and <code>manage</code> for its registry (providers, tools, agents, secrets, manifests). MailMole’s backend holds a run-only key: if it leaks, nobody can change the registry with it.</p>
+
+<figure class="code" data-file="src/modules/clients/services/api-keys.service.ts" data-start="19">
+<script type="text/x-code">
+  /** Key format: vx_<prefix>_<secret>. The prefix identifies the key in lists and revocation. */
+  async issue(clientId: number, scopes: KeyScope[], opts: { label?: string; expiresAt?: Date } = {}): Promise<IssuedKey> {
+    const prefix = randomBytes(5).toString('hex');
+    const key = `vx_${prefix}_${randomBytes(32).toString('base64url')}`;
+    const row = await this.repo.insertKey({
+      clientId,
+      prefix,
+      hash: hashKey(key),
+      scopes: [...new Set(scopes)],
+      label: opts.label ?? null,
+      expiresAt: opts.expiresAt ?? null,
+    });
+    return { key, prefix: row.prefix, scopes: row.scopes, expiresAt: row.expiresAt };
+  }
+</script>
+<ol class="notes">
+  <li data-line="21">The prefix is 5 random bytes as hex (10 chars). It’s stored in plaintext so an admin can say “revoke <code>3fa9c01b2e</code>” without anyone ever seeing the secret part.</li>
+  <li data-line="22">The secret part is 32 random bytes (256 bits), base64url so it’s safe in headers and URLs. 256 bits can’t be guessed, which is why a plain hash (no salt, no bcrypt) is enough: there’s no small password space to brute-force.</li>
+  <li data-line="26">Only the hash goes to the database (<code>client_api_keys.hash</code>, unique). The plaintext exists only in this function’s return value.</li>
+  <li data-line="27">De-duplicated scopes, stored in a Postgres enum array (<code>key_scope[]</code>).</li>
+  <li data-line="31">The plaintext <code>key</code> goes back to the admin <b>once</b>. Lose it and you issue a new one.</li>
+</ol>
+</figure>
+
+<h3>Every request: the guard</h3>
+<figure class="code" data-file="src/modules/clients/client-auth.guard.ts" data-start="19">
+<script type="text/x-code">
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const req = context.switchToHttp().getRequest<RequestWithClient>();
+    const token = bearerToken(req.headers.authorization);
+    if (!token) throw new UnauthorizedException({ code: 'UNAUTHORIZED', message: 'Missing Bearer API key' });
+
+    const key = await this.keys.resolve(token);
+    const now = Date.now();
+    if (!key || key.revokedAt || (key.expiresAt && key.expiresAt.getTime() <= now)) {
+      throw new UnauthorizedException({ code: 'UNAUTHORIZED', message: 'Invalid API key' });
+    }
+    if (key.client.status !== 'ACTIVE') {
+      throw new ForbiddenException({ code: 'CLIENT_SUSPENDED', message: `Client "${key.client.key}" is suspended` });
+    }
+    const required = this.reflector.getAllAndOverride<KeyScope[] | undefined>(REQUIRED_SCOPES_METADATA, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (required?.length && !required.some((s) => key.scopes.includes(s))) {
+      throw new ForbiddenException({ code: 'SCOPE_REQUIRED', message: `This route needs a key with scope: ${required.join(' or ')}` });
+    }
+
+    this.keys.touch(key);
+    req[REQUEST_CLIENT_PROPERTY] = { id: key.client.id, key: key.client.key, scopes: key.scopes, keyPrefix: key.prefix };
+    return true;
+  }
+</script>
+<ol class="notes">
+  <li data-line="19">A Nest <b>guard</b>: Nest runs it after middleware and before pipes and the controller. Returning <code>true</code> lets the request continue; throwing ends it with that HTTP status (the global exception filter turns it into <code>{ statusCode, error, message }</code>).</li>
+  <li data-line="24">Hash → lookup (with a 30 s cache, next walkthrough). Unknown, revoked and expired keys all get the <b>same</b> 401, so an attacker learns nothing about which keys exist.</li>
+  <li data-line="29">A real key of a suspended client is <b>403</b>, not 401: the key is fine, the client isn’t allowed. Suspending clears the cache for that client (<code>forgetClient</code>), so it applies on the next request.</li>
+  <li data-line="32">Scopes come from route metadata set by <code>@RequireScopes('run')</code> (the runs controller) or <code>@RequireScopes('manage')</code> (the registry controller). <code>getAllAndOverride</code> lets a method decorator override the class one.</li>
+  <li data-line="36">“Any of” semantics: the key needs at least one of the listed scopes. Without the decorator (e.g. <code>/v1/catalog</code>, <code>/v1/whoami</code>) any valid key passes.</li>
+  <li data-line="40"><code>touch</code> updates <code>last_used_at</code> at most once a minute per key, fire-and-forget: no extra write on every request.</li>
+  <li data-line="41">The rest of the request sees only <code>{ id, key, scopes, keyPrefix }</code> via <code>@CurrentClient()</code>. The key itself goes no further.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/clients/services/api-keys.service.ts" data-start="34">
+<script type="text/x-code">
+  /** The key's record if it exists, else null. Validity (revoked/expired/suspended) is the caller's check. */
+  async resolve(token: string): Promise<ResolvedKey | null> {
+    const hash = hashKey(token);
+    const now = Date.now();
+    const hit = this.cache.get(hash);
+    if (hit && now - hit.at < KEY_CACHE_TTL_MS) return hit.value;
+
+    const row = await this.repo.findKeyByHash(hash);
+    const value: ResolvedKey | null = row
+      ? {
+          keyId: row.id,
+          prefix: row.prefix,
+          scopes: row.scopes,
+          expiresAt: row.expiresAt,
+          revokedAt: row.revokedAt,
+          lastUsedAt: row.lastUsedAt,
+          client: { id: row.client.id, key: row.client.key, status: row.client.status },
+        }
+      : null;
+    // Bounded cache (also caches misses, so random keys can't hammer the DB).
+    if (this.cache.size >= KEY_CACHE_MAX_ENTRIES) this.cache.clear();
+    this.cache.set(hash, { at: now, value });
+    return value;
+  }
+</script>
+<ol class="notes">
+  <li data-line="36">Lookup is by <b>hash equality</b> (a unique index). The old env list was compared in constant time to avoid timing attacks; here an attacker can’t steer the lookup without a sha256 preimage, so no constant-time scan is needed.</li>
+  <li data-line="39">A cache hit younger than 30 s skips the database. This is the trade-off: revoking a key is immediate on the instance that did it (<code>revoke</code> deletes the cache entry) but takes up to 30 s on other instances.</li>
+  <li data-line="54">Misses are cached too (<code>value: null</code>): a client sending random keys can’t turn every request into a DB query. The cache is capped at 10,000 entries and simply cleared when full.</li>
+</ol>
+</figure>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "A request with a scoped key",
+  "subtitle": "MailMole’s backend (run-only key) runs an agent, then tries to apply a manifest with the same key",
+  "intro": "The same key passes one route and fails the other. Nothing in the controllers checks scopes: the guard reads them from route metadata. Press **Next**.",
+  "lanes": [
+    {"id": "app", "label": "MailMole", "sub": "backend"},
+    {"id": "guard", "label": "ClientAuthGuard", "sub": "Vortex"},
+    {"id": "keys", "label": "ApiKeysService", "sub": "30 s cache"},
+    {"id": "db", "label": "Postgres", "sub": "client_api_keys"},
+    {"id": "ctl", "label": "Controller", "sub": "runs / registry"}
+  ],
+  "steps": [
+    {"from": "app", "to": "guard", "label": "POST /v1/runs", "title": "Request arrives with a Bearer key", "note": "Header `Authorization: Bearer vx_<prefix>_<secret>`. The key is MailMole’s run-only key (`VORTEX_API_KEY` in its `.env`).", "payload": {"agent": "mailmole.thread-labeler", "subject": "user:1", "inputs": {"threadId": 1147}}},
+    {"from": "guard", "to": "keys", "label": "resolve(token)", "title": "Hash and look up", "note": "`hashKey(token)` = sha256 hex. First request in 30 s → cache miss.", "where": "api-keys.service.ts:35"},
+    {"from": "keys", "to": "db", "label": "findKeyByHash", "title": "One indexed lookup", "note": "`client_api_keys.hash` is unique. The row comes back joined with its client."},
+    {"from": "db", "to": "keys", "label": "key row + client", "kind": "return", "title": "The key’s record", "payload": {"prefix": "<10 hex>", "scopes": ["run"], "revokedAt": null, "expiresAt": null, "client": {"id": 1, "key": "mailmole", "status": "ACTIVE"}}},
+    {"from": "guard", "to": "guard", "label": "valid · ACTIVE · has run", "title": "Checks pass", "note": "Not revoked, not expired, client ACTIVE. The route has `@RequireScopes('run')`; the key has `run`.", "where": "client-auth.guard.ts:26-38"},
+    {"from": "guard", "to": "ctl", "label": "req.vortexClient", "tone": "good", "title": "Request continues", "note": "The controller sees `{ id: 1, key: 'mailmole', scopes: ['run'], keyPrefix }`. The run starts (chapters 04–05)."},
+    {"divider": "same key, a registry route"},
+    {"from": "app", "to": "guard", "label": "PUT /v1/registry/apply", "title": "Same key, manage route", "note": "Someone tries to apply a manifest with the backend’s key."},
+    {"from": "guard", "to": "keys", "label": "resolve(token)", "title": "Cache hit", "note": "Same hash within 30 s → no DB query."},
+    {"from": "guard", "to": "app", "label": "403 SCOPE_REQUIRED", "kind": "return", "tone": "bad", "title": "Refused before the controller", "note": "The registry controller is decorated `@RequireScopes('manage')`. This is the live result from Phase 2: “Run-only key used to manage the registry → `SCOPE_REQUIRED`”.", "payload": {"statusCode": 403, "error": "SCOPE_REQUIRED", "message": "This route needs a key with scope: manage"}}
+  ]
+}
+</script>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 3</span>Namespaces: ownership is in the key</h2>
+<p>How does Vortex know who owns provider <code>mailmole-crm</code>? It reads it from the key: the part before the first <code>-</code>. That only works if <b>client keys never contain <code>-</code></b>, which is the first deviation from the plan, made while building.</p>
+
+<figure class="code" data-file="src/modules/clients/constants/clients.constants.ts" data-start="1">
+<script type="text/x-code">
+/**
+ * Client keys: lowercase letters/digits, no '-'. A client's key is its namespace:
+ * agents '<client>.<name>', providers '<client>' or '<client>-<name>'. Because client
+ * keys never contain '-', the owner of any provider key is the part before the first '-'.
+ */
+export const CLIENT_KEY_PATTERN = /^[a-z][a-z0-9]{1,31}$/;
+
+/** Never usable as client keys. */
+export const RESERVED_CLIENT_KEYS = ['admin', 'platform', 'vortex', 'system'];
+</script>
+<ol class="notes">
+  <li data-line="6">2–32 characters, lowercase letters and digits, no <code>-</code>, no <code>.</code>. Without this rule, a client named <code>mailmole-x</code> could register provider <code>mailmole-x</code> and Vortex couldn’t tell whether it belongs to <code>mailmole</code> or <code>mailmole-x</code>.</li>
+  <li data-line="9">Reserved names keep room for a future platform owner (platform-owned shared providers were deferred).</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/registry/services/registry.service.ts" data-start="39">
+<script type="text/x-code">
+  /** The client a provider key belongs to, checked against the actor. */
+  async ownerFor(actor: Actor, providerKey: string, declaredOwner?: string): Promise<Client> {
+    const ownerKey = ownerOfProviderKey(providerKey);
+    if (actor.kind === 'client') {
+      if (ownerKey !== actor.clientKey) {
+        throw new ForbiddenException({ code: 'NAMESPACE_FORBIDDEN', message: `"${providerKey}" is outside your namespace "${actor.clientKey}"` });
+      }
+      return this.clients.require(actor.clientKey);
+    }
+    if (declaredOwner !== undefined && declaredOwner !== ownerKey) {
+      throw invalid([`owner: provider "${providerKey}" belongs to namespace "${ownerKey}", not "${declaredOwner}"`]);
+    }
+    const owner = await this.clients.find(ownerKey);
+    if (!owner) throw invalid([`owner: no client "${ownerKey}" (create it first)`]);
+    return owner;
+  }
+</script>
+<ol class="notes">
+  <li data-line="40">An <b>actor</b> is either <code>{ kind: 'client', clientId, clientKey }</code> (an app’s manage key) or <code>{ kind: 'admin' }</code>. The same service serves both route families, so the rules can’t drift apart.</li>
+  <li data-line="41"><code>ownerOfProviderKey</code> (line 22) is just <code>providerKey.split('-')[0]</code>.</li>
+  <li data-line="43">An app writing outside its namespace gets <b>403 <code>NAMESPACE_FORBIDDEN</code></b>. Writing is where we’re explicit: it’s the app’s own request, so telling it why is safe.</li>
+  <li data-line="48">The admin can act for any client but follows the same rule: the owner is still derived from the key, and a contradicting <code>owner</code> field is a 422.</li>
+</ol>
+</figure>
+
+<p>Reads are different: <b>another client’s resource looks exactly like a missing one</b>.</p>
+<figure class="code" data-file="src/modules/registry/services/registry.service.ts" data-start="156">
+<script type="text/x-code">
+  async getProvider(actor: Actor, key: string): Promise<ProviderView> {
+    const row = await this.repo.findProvider(key);
+    // Another client's provider looks exactly like a missing one.
+    if (!row || (actor.kind === 'client' && row.ownerClientId !== actor.clientId)) {
+      throw new NotFoundException({ code: 'PROVIDER_NOT_FOUND', message: `No provider "${key}"` });
+    }
+    return this.providerView(row);
+  }
+</script>
+<ol class="notes">
+  <li data-line="159">If ExProf asked for <code>mailmole</code> and got 403, it would learn that <code>mailmole</code> exists. 404 reveals nothing. The same pattern is used for tools, agents (<code>AGENT_NOT_FOUND</code> when running another app’s agent), runs and sessions.</li>
+  <li data-line="162">The view never contains the secret, only <code>secretRef</code> (a name like <code>db:tool-signing</code>) and <code>secretAvailable: true|false</code>.</li>
+</ol>
+</figure>
+
+<div class="card" id="who-lab">
+  <h3 style="margin-top:0">Try it: who may do what?</h3>
+  <p class="small muted">Pick a key and an action. The answer and the line that decides it come from the code above (and the executor/runtime for the last rows).</p>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">
+    <div><label class="small" for="who-key"><b>Key</b></label>
+      <select id="who-key" class="search" style="margin-top:4px">
+        <option value="mmrun">mailmole · scopes [run] (its backend)</option>
+        <option value="mmall">mailmole · scopes [run, manage]</option>
+        <option value="exall">exprof · scopes [run, manage]</option>
+        <option value="admin">platform admin key (env ADMIN_KEY_HASH)</option>
+      </select></div>
+    <div><label class="small" for="who-act"><b>Action</b></label>
+      <select id="who-act" class="search" style="margin-top:4px">
+        <option value="run">POST /v1/runs  mailmole.thread-labeler</option>
+        <option value="tool">PUT  /v1/registry/tools/mailmole.threads.get</option>
+        <option value="prov">PUT  /v1/registry/providers/exprof-crm</option>
+        <option value="getprov">GET  /v1/registry/providers/mailmole</option>
+        <option value="env">register a provider with secretRef "env:TOOLS_SECRET_X"</option>
+        <option value="call">tool call mailmole.threads.get (executor)</option>
+        <option value="client">PUT  /v1/admin/clients/acme</option>
+      </select></div>
+  </div>
+  <div id="who-out" style="margin-top:12px"></div>
+</div>
+<script>
+(function () {
+  const R = (cls, status, why, where) => ({ cls, status, why, where });
+  const scope403 = R('bad', '403 SCOPE_REQUIRED', 'The key is valid but lacks <code>manage</code>. The guard stops it before the controller runs.', 'client-auth.guard.ts:36');
+  const admin401 = R('bad', '401 UNAUTHORIZED', 'Admin routes use <code>AdminAuthGuard</code>, which compares the key’s sha256 with <code>ADMIN_KEY_HASH</code>. Client keys never pass it.', 'admin-auth.guard.ts:18');
+  const T = {
+    mmrun: {
+      run: R('good', '200 (run starts)', 'The runs controller needs <code>run</code>; the agent belongs to <code>mailmole</code>.', 'runtime.service.ts:124'),
+      tool: scope403, prov: scope403, getprov: scope403, env: scope403,
+      call: R('good', 'ok', 'Inside a MailMole run, <code>AccessPolicy.canUseTool</code>: the tool’s provider is owned by the caller.', 'tool-executor.service.ts:60'),
+      client: admin401 },
+    mmall: {
+      run: R('good', '200 (run starts)', 'Same as above: <code>run</code> scope, own agent.', 'runtime.service.ts:124'),
+      tool: R('good', '200 updated', 'Provider <code>mailmole</code> is in its namespace; the tool key starts with <code>mailmole.</code>; schemas pass.', 'registry.service.ts:134'),
+      prov: R('bad', '403 NAMESPACE_FORBIDDEN', '<code>exprof-crm</code> → owner <code>exprof</code> ≠ <code>mailmole</code>.', 'registry.service.ts:43'),
+      getprov: R('good', '200', 'Own provider. The view has <code>secretRef</code> and <code>secretAvailable</code>, never the secret.', 'registry.service.ts:156'),
+      env: R('bad', '422 DEFINITION_INVALID', '“<code>env:</code> references are reserved for the platform admin; store a secret and use <code>db:&lt;name&gt;</code>”. An app must not read Vortex’s process env.', 'registry.service.ts:109'),
+      call: R('good', 'ok', 'Owner = caller.', 'tool-executor.service.ts:60'),
+      client: admin401 },
+    exall: {
+      run: R('bad', '404 AGENT_NOT_FOUND', 'Another client’s agent looks exactly like a missing one.', 'runtime.service.ts:124'),
+      tool: R('bad', '422 provider: no provider "mailmole"', '<code>assertCanManage</code> answers as if the provider didn’t exist.', 'registry.service.ts:182'),
+      prov: R('good', '200 created', 'In its own namespace (if its <code>db:</code> secret exists).', 'registry.service.ts:122'),
+      getprov: R('bad', '404 PROVIDER_NOT_FOUND', 'Reads never reveal other clients’ resources.', 'registry.service.ts:159'),
+      env: R('bad', '422 DEFINITION_INVALID', '<code>env:</code> is admin-only.', 'registry.service.ts:109'),
+      call: R('bad', 'TOOL_FORBIDDEN (no HTTP call)', 'Owner ≠ caller. Live-checked in Phase 1.5. An ExProf agent can’t even <b>save</b> a mapping to it (save rule 6).', 'tool-executor.service.ts:60'),
+      client: admin401 },
+    admin: {
+      run: R('bad', '401 UNAUTHORIZED', 'The admin key isn’t a client key, so <code>ClientAuthGuard</code> rejects it. The admin uses <code>POST /v1/admin/agents/:key/dry-run</code> instead (not in production).', 'client-auth.guard.ts:26'),
+      tool: R('good', '200 (via /v1/admin/tools)', 'Same <code>RegistryService</code> rules, any namespace.', 'registry.service.ts:134'),
+      prov: R('good', '200 (via /v1/admin/providers)', 'The owner is still derived from the key: <code>exprof</code>.', 'registry.service.ts:48'),
+      getprov: R('good', '200', 'The admin sees all clients’ providers.', 'registry.service.ts:156'),
+      env: R('good', 'allowed', 'If the env var is set in Vortex and holds ≥ 32 bytes.', 'registry.service.ts:108'),
+      call: R('good', 'ok via test-call as mailmole', '<code>POST /v1/admin/tools/:key/test-call { client, subject, args }</code> runs the executor as that client. Disabled in production.', 'tool-executor.service.ts:60'),
+      client: R('good', '200', 'Creates the client row. Key pattern and reserved names are checked.', 'clients.service.ts:25') },
+  };
+  const $ = (id) => document.getElementById(id);
+  function show() {
+    const r = T[$('who-key').value][$('who-act').value];
+    $('who-out').innerHTML = `<div class="callout ${r.cls}"><span class="t">${r.status}</span>${r.why}<br><span class="small muted">Decided at <code>${r.where}</code></span></div>`;
+  }
+  $('who-key').addEventListener('change', show);
+  $('who-act').addEventListener('change', show);
+  show();
+})();
+</script>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 4</span>Secrets per client: <code>db:</code> refs, AES-256-GCM with AAD</h2>
+<p>A tool call is signed with HMAC-SHA256 using a secret both sides know (chapter 02). Before Phase 1.5, Vortex read it from its own env (<code>TOOLS_SECRET_MAILMOLE</code>): every new provider meant editing Vortex’s <code>.env</code> and restarting. Now the provider row holds a <b>reference</b>, never the value:</p>
+<div class="table-wrap"><table>
+  <tr><th><code>secret_ref</code></th><th>Value lives in</th><th>Who may use it</th></tr>
+  <tr><td><code>db:tool-signing</code></td><td>the <code>secrets</code> table, encrypted, owned by the provider’s client</td><td>the owning app (its own secrets only)</td></tr>
+  <tr><td><code>env:NAME</code></td><td>Vortex’s process environment</td><td>platform admin only (an app must never point at Vortex’s env)</td></tr>
+</table></div>
+
+<figure class="code" data-file="src/modules/registry/services/registry.service.ts" data-start="103">
+<script type="text/x-code">
+  // secret_ref rules: clients may only reference their own stored secrets ('db:');
+  // 'env:' reads Vortex's process env, so only the platform admin may use it.
+  private async secretRefProblems(actor: Actor, owner: Client, ref: string): Promise<string[]> {
+    const parsed = SecretsService.parseRef(ref);
+    if (!parsed) return ['secretRef: must be "db:<secret name>" or (admin only) "env:<ENV_VAR>"'];
+    if (parsed.kind === 'env') {
+      if (actor.kind !== 'admin') return ['secretRef: "env:" references are reserved for the platform admin; store a secret and use "db:<name>"'];
+      const value = this.secrets.envValue(parsed.name);
+      if (!value) return [`secretRef: env var ${parsed.name} is not set in Vortex's environment`];
+      if (Buffer.byteLength(value) < 32) return [`secretRef: env var ${parsed.name} must hold at least 32 bytes`];
+      return [];
+    }
+    if (!this.secrets.dbSecretsEnabled) return ['secretRef: database secrets are disabled (SECRETS_ENCRYPTION_KEY unset)'];
+    if (!(await this.secrets.exists(owner.id, parsed.name))) return [`secretRef: client "${owner.key}" has no secret "${parsed.name}"`];
+    return [];
+  }
+</script>
+<ol class="notes">
+  <li data-line="109">Without this, an app could register a provider with <code>env:DATABASE_URL</code> pointing at its own server and receive Vortex’s DB password as an HMAC key… indirectly. Rule: apps can only reference what they stored themselves.</li>
+  <li data-line="112">HMAC-SHA256 wants a key of at least 32 bytes. Secrets are also checked on <code>put</code> (32–4096 bytes).</li>
+  <li data-line="116">Checked <b>at save time</b>: a provider pointing at a secret that doesn’t exist is a 422 now, not a <code>SECRET_MISSING</code> on the first live call. Lookup is by <code>(owner.id, name)</code>: one app can’t reference another app’s secret by name.</li>
+</ol>
+</figure>
+
+<h3>Sealing and opening</h3>
+<figure class="code" data-file="src/common/crypto/sealed-box.ts" data-start="17">
+<script type="text/x-code">
+export function seal(key: Buffer, plaintext: string, aad: string): Sealed {
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv(CIPHER, key, iv);
+  cipher.setAAD(Buffer.from(aad));
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return { ciphertext: ciphertext.toString('base64'), iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64') };
+}
+
+/** Plaintext, or null when the key is wrong, the AAD doesn't match, or the row was tampered with. */
+export function open(key: Buffer, sealed: Sealed, aad: string): string | null {
+  try {
+    const decipher = createDecipheriv(CIPHER, key, Buffer.from(sealed.iv, 'base64'));
+    decipher.setAAD(Buffer.from(aad));
+    decipher.setAuthTag(Buffer.from(sealed.tag, 'base64'));
+    return Buffer.concat([decipher.update(Buffer.from(sealed.ciphertext, 'base64')), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="18">A fresh random 12-byte IV (nonce) per seal. GCM breaks badly if a (key, IV) pair is ever reused, so it’s never derived from anything predictable.</li>
+  <li data-line="20"><b>AAD</b> (additional authenticated data): not encrypted, not stored, but mixed into the authentication tag. Here it’s <code>"&lt;ownerClientId&gt;:&lt;name&gt;"</code>. To open the row you must supply the same string.</li>
+  <li data-line="22">GCM produces a 16-byte <b>tag</b>: a MAC over the ciphertext and the AAD. Three base64 columns are stored: <code>ciphertext</code>, <code>iv</code>, <code>tag</code>.</li>
+  <li data-line="31"><code>final()</code> throws if the tag doesn’t match: wrong key, wrong AAD, or any byte changed. That throw becomes <code>null</code>, which callers treat as “secret missing”.</li>
+</ol>
+</figure>
+<div class="callout"><span class="t">Later</span>In Phase 1.5 this code lived inside <code>SecretsService</code>. S3 (sessions) moved it to <code>src/common/crypto/sealed-box.ts</code> so session transcripts could be sealed the same way, with AAD <code>&lt;sessionId&gt;:&lt;seq&gt;</code> (chapter 10).</div>
+
+<figure class="code" data-file="src/modules/secrets/secrets.service.ts" data-start="78">
+<script type="text/x-code">
+  /** Plaintext for a provider's secret_ref, or null if missing/unreadable. Never logged. */
+  async resolve(ref: string | null, ownerClientId: number): Promise<string | null> {
+    const parsed = ref ? SecretsService.parseRef(ref) : null;
+    if (!parsed) return null;
+    if (parsed.kind === 'env') return this.envValue(parsed.name) ?? null;
+    if (!this.key) return null;
+    const row = await this.db.query.secrets.findFirst({
+      where: and(eq(secrets.ownerClientId, ownerClientId), eq(secrets.name, parsed.name)),
+    });
+    if (!row) return null;
+    // null: wrong SECRETS_ENCRYPTION_KEY or tampered row, treated as missing.
+    return open(this.key, row, `${ownerClientId}:${parsed.name}`);
+  }
+</script>
+<ol class="notes">
+  <li data-line="79">Called by <code>HttpToolAdapter</code> on every tool call with the <b>provider’s</b> owner id, never the caller’s.</li>
+  <li data-line="83"><code>this.key</code> is <code>SECRETS_ENCRYPTION_KEY</code> (32 bytes, hex or base64), read once at boot. Change or lose it and every <code>db:</code> secret (and later every session transcript) becomes unreadable.</li>
+  <li data-line="89">The AAD is rebuilt from where the row is <b>supposed</b> to belong. Someone with DB write access who copies MailMole’s secret row to ExProf’s owner id gets <code>null</code>, not MailMole’s signing key.</li>
+</ol>
+</figure>
+
+<div class="card" id="aad-lab">
+  <h3 style="margin-top:0">Try it: why the AAD matters</h3>
+  <p class="small muted">Real AES-256-GCM in your browser (WebCrypto), same construction as <code>sealed-box.ts</code>. Seal a value for an owner, then try to open it as someone else, or tamper with it.</p>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
+    <div><label class="small" for="aad-val"><b>secret value</b></label><input id="aad-val" class="search" value="example-signing-secret-at-least-32-bytes!" style="font-family:var(--mono);margin-top:4px"></div>
+    <div><label class="small" for="aad-seal"><b>seal with AAD</b></label><input id="aad-seal" class="search" value="1:tool-signing" style="font-family:var(--mono);margin-top:4px"></div>
+    <div><label class="small" for="aad-open"><b>open with AAD</b></label><input id="aad-open" class="search" value="1:tool-signing" style="font-family:var(--mono);margin-top:4px"></div>
+  </div>
+  <p style="margin:12px 0 0"><button class="chip accent" id="aad-go" type="button">Seal, then open</button> <button class="chip" id="aad-copy" type="button">Open as 2:tool-signing</button> <button class="chip" id="aad-tamper" type="button">Seal, flip one byte, open</button></p>
+  <div id="aad-out" style="margin-top:12px"></div>
+  <p class="small muted" style="margin-bottom:0">Owner ids here are illustrative (1 = mailmole, 2 = exprof).</p>
+</div>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const enc = new TextEncoder();
+  const b64 = (u8) => btoa(String.fromCharCode(...u8));
+  const e = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  async function run(tamper) {
+    const out = $('aad-out');
+    if (!window.crypto || !crypto.subtle) { out.innerHTML = '<div class="callout warn"><span class="t">WebCrypto unavailable</span>Open this page over http://localhost or https to run the demo.</div>'; return; }
+    const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode($('aad-seal').value), tagLength: 128 }, key, enc.encode($('aad-val').value)));
+    const ct = sealed.slice(0, -16), tag = sealed.slice(-16);
+    if (tamper) sealed[0] ^= 1;
+    let opened;
+    try { opened = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: enc.encode($('aad-open').value), tagLength: 128 }, key, sealed)); }
+    catch { opened = null; }
+    out.innerHTML = '<div class="table-wrap"><table><tr><th>column</th><th>stored value (base64)</th></tr>' +
+      `<tr><td>ciphertext</td><td><code>${b64(ct)}</code></td></tr><tr><td>iv</td><td><code>${b64(iv)}</code></td></tr><tr><td>tag</td><td><code>${b64(tag)}</code></td></tr></table></div>` +
+      (opened === null
+        ? `<div class="callout bad"><span class="t">open() → null</span>The tag check failed${tamper ? ' (one ciphertext byte was changed)' : ` (sealed for <code>${e($('aad-seal').value)}</code>, opened as <code>${e($('aad-open').value)}</code>)`}. Vortex treats this as “secret missing”: the tool call fails with <code>SECRET_MISSING</code>, nothing is signed.</div>`
+        : `<div class="callout good"><span class="t">open() → plaintext</span><code>${e(opened)}</code></div>`);
+  }
+  $('aad-go').addEventListener('click', () => run(false));
+  $('aad-copy').addEventListener('click', () => { $('aad-open').value = '2:tool-signing'; run(false); });
+  $('aad-tamper').addEventListener('click', () => { $('aad-open').value = $('aad-seal').value; run(true); });
+})();
+</script>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Where MailMole’s signing secret travels",
+  "subtitle": "Stored once by the app, used on every tool call, never returned by any API",
+  "lanes": [
+    {"id": "team", "label": "MailMole team", "sub": "manage key"},
+    {"id": "vx", "label": "Vortex", "sub": "registry + secrets"},
+    {"id": "db", "label": "Postgres", "sub": "secrets"},
+    {"id": "ad", "label": "HttpToolAdapter", "sub": "per call"},
+    {"id": "mm", "label": "MailMole", "sub": "tool server"}
+  ],
+  "steps": [
+    {"from": "team", "to": "vx", "label": "set-secret.sh tool-signing", "title": "Store the secret", "note": "`PUT /v1/registry/secrets/tool-signing` with `{ value }`. The script reads the value from stdin so it never lands in shell history. It is the **same** value as MailMole’s `VORTEX_TOOL_SECRET`.", "payload": {"value": "<32–4096 bytes, read from stdin>"}},
+    {"from": "vx", "to": "db", "label": "seal(key, value, \"1:tool-signing\")", "title": "Encrypted, bound to owner + name", "note": "Upsert on `(owner_client_id, name)`. Only ciphertext, iv and tag are written.", "where": "secrets.service.ts:52", "payload": {"ownerClientId": 1, "name": "tool-signing", "ciphertext": "base64…", "iv": "base64(12 bytes)", "tag": "base64(16 bytes)"}},
+    {"from": "vx", "to": "team", "label": "{ name, updatedAt }", "kind": "return", "title": "No value comes back", "note": "`GET /v1/registry/secrets` lists names and dates only. There is no route that returns a value."},
+    {"from": "team", "to": "vx", "label": "apply manifest (secretRef db:tool-signing)", "title": "The provider references it by name", "note": "`secretRefProblems` checks that client `mailmole` has a secret `tool-signing`. This was the one diff the live `--plan` showed: `env:TOOLS_SECRET_MAILMOLE` → `db:tool-signing`."},
+    {"divider": "later, on every tool call"},
+    {"from": "ad", "to": "db", "label": "resolve(\"db:tool-signing\", owner 1)", "title": "Look up by the provider’s owner", "where": "http-tool.adapter.ts:15"},
+    {"from": "db", "to": "ad", "label": "open(…, \"1:tool-signing\")", "kind": "return", "title": "Decrypted in memory", "note": "Plaintext exists only for the duration of the call. Never logged. If it can’t be opened → `SECRET_MISSING`, no request is sent."},
+    {"from": "ad", "to": "mm", "label": "POST + X-Vortex-Signature: v1=…", "title": "Signed request", "note": "HMAC-SHA256 over `v1, timestamp, callId, client, subject, toolKey, sha256(body)`."},
+    {"from": "mm", "to": "mm", "label": "verify with VORTEX_TOOL_SECRET", "tone": "good", "title": "MailMole verifies with its copy", "note": "Accepts the current or the previous secret, so rotation is: set the new value in both places, then drop the old one."}
+  ]
+}
+</script>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 5</span>Manifests: registry as code</h2>
+<p>Before, MailMole’s tools were registered by <code>seed-mailmole-tools.sh</code>, a one-off script. Now each app keeps a <code>vortex.manifest.json</code> in its own repo: the reviewable source of truth for everything it registers. Applying it is <b>idempotent</b>: run it ten times, the result is the same as once.</p>
+
+<figure class="code" data-lang="json" data-title="mailmole-backend/vortex.manifest.json (shape; schemas trimmed)">
+<script type="text/x-code">
+{
+  "version": 1,
+  "client": "mailmole",
+  "providers": [{
+    "key": "mailmole", "kind": "http",
+    "baseUrl": "http://localhost:3123/api/internal/agent-tools",
+    "secretRef": "db:tool-signing", "timeoutMs": 5000,
+    "tools": [
+      { "name": "threads.get",    "path": "/threads.get",    "scope": "user", "description": "…", "argsSchema": {…}, "resultSchema": {…} },
+      { "name": "threads.search", "path": "/threads.search", "scope": "user", "description": "…", "argsSchema": {…}, "resultSchema": {…} }
+    ]
+  }],
+  "agents": [ … added in Phase 2 … ]
+}
+</script>
+<ol class="notes">
+  <li data-line="3"><code>client</code> must match the key’s client, or <code>403 NAMESPACE_FORBIDDEN</code>. A manage key can’t apply someone else’s manifest.</li>
+  <li data-line="7"><code>db:tool-signing</code>: the app’s own stored secret. No secret values ever appear in a manifest, so it’s safe to commit.</li>
+  <li data-line="9">Tool keys are formed as <code>&lt;provider&gt;.&lt;name&gt;</code> → <code>mailmole.threads.get</code>. <code>scope: "user"</code>: this tool answers for one end user (Part 7).</li>
+  <li data-line="13">The <code>agents</code> section came in Phase 2 (chapter 04), agent calls inside it in S2. Phase 1.5 manifests held providers and tools only.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/registry/services/manifest.service.ts" data-start="27">
+<script type="text/x-code">
+  async apply(actor: Actor, manifest: Manifest, plan: boolean): Promise<ApplyReport> {
+    if (actor.kind === 'client' && manifest.client !== actor.clientKey) {
+      throw new ForbiddenException({ code: 'NAMESPACE_FORBIDDEN', message: `Manifest is for "${manifest.client}", your key is for "${actor.clientKey}"` });
+    }
+    const owner = await this.clients.find(manifest.client);
+    if (!owner) throw invalid([`client: no client "${manifest.client}"`]);
+
+    const problems: string[] = [];
+    const providers: { value: PreparedProvider; tools: PreparedTool[] }[] = [];
+    const seen = new Set<string>();
+
+    for (const [i, p] of manifest.providers.entries()) {
+      const at = `providers[${i}].`;
+      if (!PROVIDER_KEY_PATTERN.test(p.key)) problems.push(`${at}key: must be "<client>" or "<client>-<name>"`);
+      else if (ownerOfProviderKey(p.key) !== owner.key) problems.push(`${at}key: "${p.key}" is outside namespace "${owner.key}"`);
+      if (seen.has(p.key)) problems.push(`${at}key: "${p.key}" appears twice`);
+      seen.add(p.key);
+
+      const existing = await this.repo.findProvider(p.key);
+      if (existing && existing.ownerClientId !== owner.id) problems.push(`${at}key: "${p.key}" belongs to another client`);
+
+      const { tools, key, ...body } = p;
+      const prepared = await this.registry.prepareProvider(actor, owner, key, body, at);
+      problems.push(...prepared.problems);
+</script>
+<ol class="notes">
+  <li data-line="34"><b>Collect, don’t throw.</b> Every problem goes into one list with a path (<code>providers[0].tools[1].argsSchema: …</code>), so one 422 shows everything wrong with the file.</li>
+  <li data-line="36"><code>seen</code> catches duplicates inside the manifest, and later tells what exists in the DB but isn’t in the file (<code>notInManifest</code>).</li>
+  <li data-line="49">The <b>same</b> <code>prepareProvider</code> the single <code>PUT /v1/registry/providers/:key</code> route uses. Two ways in, one set of rules.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/registry/services/manifest.service.ts" data-start="100">
+<script type="text/x-code">
+    if (problems.length) throw invalid(problems);
+
+    // Diff against what exists.
+    const report: ApplyReport = { plan, created: [], updated: [], unchanged: [], notInManifest: [] };
+    for (const { value, tools } of providers) {
+      const existing = await this.repo.findProvider(value.key);
+      classify(report, `provider ${value.key}`, existing && {
+        kind: existing.kind, baseUrl: existing.baseUrl, secretRef: existing.secretRef, timeoutMs: existing.timeoutMs, enabled: existing.enabled,
+      }, { kind: value.kind, baseUrl: value.baseUrl, secretRef: value.secretRef, timeoutMs: value.timeoutMs, enabled: value.enabled });
+</script>
+<ol class="notes">
+  <li data-line="100">Validation is complete before anything is written. A broken manifest changes <b>nothing</b>, not even the parts that were fine.</li>
+  <li data-line="106"><code>classify</code> compares the stored fields with the new ones as <b>stable JSON</b> (sorted keys), so key order in the file doesn’t create fake “updated” entries. No stored row → <code>created</code>.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/registry/services/manifest.service.ts" data-start="125">
+<script type="text/x-code">
+    if (!plan && report.created.length + report.updated.length > 0) {
+      await this.repo.transaction(async (tx) => {
+        for (const { value, tools } of providers) {
+          const row = await this.repo.upsertProvider(value, tx);
+          for (const t of tools) await this.repo.upsertTool({ ...t, providerId: row.id }, tx);
+        }
+        // After tools: agents resolve TOOL inputs by key inside the same transaction; called
+        // agents are written before their callers (agent_calls references the child's row).
+        for (const a of callOrder(agents)) await this.agents.write(tx, a, actor);
+      });
+    }
+    return report;
+</script>
+<ol class="notes">
+  <li data-line="125"><code>?plan=1</code> returns the same report and stops here. Nothing changed → no transaction at all.</li>
+  <li data-line="126"><b>One transaction</b>: if any write fails, the database rolls back to before the apply. You never get half a manifest.</li>
+  <li data-line="128">Upserts only. There is no delete path: a resource removed from the file is reported in <code>notInManifest</code> and stays. Disabling is explicit (<code>enabled: false</code>). Deleting by omission is how one bad merge wipes production.</li>
+  <li data-line="131">Lines 131–133 came later: agents in Phase 2, <code>callOrder</code> (children before parents) in S2.</li>
+</ol>
+</figure>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "MailMole moves onto the common path",
+  "subtitle": "What actually happened on 2026-11-21: plan, apply, apply again",
+  "intro": "After the migrations, MailMole’s provider row still pointed at `env:TOOLS_SECRET_MAILMOLE`. MailMole stored its secret with its own key, then applied its new manifest.",
+  "lanes": [
+    {"id": "sh", "label": "apply-manifest.sh", "sub": "MailMole manage key"},
+    {"id": "ms", "label": "ManifestService", "sub": "Vortex"},
+    {"id": "rs", "label": "RegistryService", "sub": "same rules"},
+    {"id": "db", "label": "Postgres"}
+  ],
+  "steps": [
+    {"from": "sh", "to": "ms", "label": "PUT /v1/registry/apply?plan=1", "title": "Dry run first (--plan)", "note": "Body = the whole manifest file."},
+    {"from": "ms", "to": "rs", "label": "prepareProvider / prepareTool", "title": "Validate everything", "note": "Namespace, kind has an adapter, base URL (http(s), no credentials/query), `secretRef` resolvable, tool key prefix, schemas valid, args `type: object`, no identity-like arg names (`userId`, `subject`…)."},
+    {"from": "ms", "to": "db", "label": "read existing rows", "title": "Diff"},
+    {"from": "ms", "to": "sh", "label": "report (plan: true)", "kind": "return", "title": "Exactly one change", "note": "Only the provider changed: its `secretRef`. The tools were identical.", "payload": {"plan": true, "created": [], "updated": ["provider mailmole"], "unchanged": ["tool mailmole.threads.get", "tool mailmole.threads.search"], "notInManifest": []}},
+    {"divider": "apply"},
+    {"from": "sh", "to": "ms", "label": "PUT /v1/registry/apply", "title": "Apply for real"},
+    {"from": "ms", "to": "db", "label": "BEGIN · upserts · COMMIT", "title": "One transaction", "tone": "good"},
+    {"divider": "apply again"},
+    {"from": "sh", "to": "ms", "label": "PUT /v1/registry/apply", "title": "Second apply"},
+    {"from": "ms", "to": "sh", "label": "all unchanged", "kind": "return", "tone": "good", "title": "Idempotent", "note": "Nothing created or updated → no transaction opened.", "payload": {"plan": false, "created": [], "updated": [], "unchanged": ["provider mailmole", "tool mailmole.threads.get", "tool mailmole.threads.search"], "notInManifest": []}}
+  ]
+}
+</script>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 6</span>One AccessPolicy, provider kinds and adapters</h2>
+<p>Phase 1 had a hard-coded owner check inside the executor. It moved into one class, so that when sharing arrives it changes in exactly one place, and the executor, the agent validator and the catalog can’t disagree.</p>
+
+<figure class="code" data-file="src/modules/tools/services/access-policy.service.ts" data-start="4">
+<script type="text/x-code">
+// THE place that decides whether a client may use a tool. Used by the executor
+// on every call; from Phase 2 also by the agent save validator and the catalog.
+//
+// Today: owner only. Sharing (grants, platform providers) will be added here,
+// and only together with subject links, so a user id from one app is never
+// sent to another app's user-scoped tool (plans/platform-generalization.md G3+G6).
+@Injectable()
+export class AccessPolicy {
+  canUseTool(clientId: number, tool: ToolWithProvider): boolean {
+    return this.canUseOwnedBy(clientId, tool.provider.ownerClientId);
+  }
+
+  /** Same decision from the owner id alone (agent save validation, manifests). */
+  canUseOwnedBy(clientId: number, ownerClientId: number): boolean {
+    return ownerClientId === clientId;
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="12">Run time: the executor has the full tool row (with provider) and asks this before any HTTP call.</li>
+  <li data-line="17">Save time: the validator only knows owner ids (a manifest’s tools may not be saved yet), so the same rule is available from ids alone.</li>
+  <li data-line="18">The whole policy today is one comparison. The point isn’t the logic, it’s that there is exactly <b>one</b> place to change. The planned version: owner, or platform-public, or a grant exists, and for <code>user</code> tools a subject link.</li>
+</ol>
+</figure>
+
+<h3>Provider kinds: transport changes, guarantees don’t</h3>
+<figure class="code" data-file="src/modules/tools/types/tool-adapter.types.ts" data-start="20">
+<script type="text/x-code">
+/**
+ * One adapter per provider kind (http, builtin, mcp, rest, agent). Adapters only
+ * change HOW a tool is invoked; access checks, args/result validation, retries,
+ * size limits and logging are the executor's and identical for every kind.
+ */
+export interface ToolAdapter {
+  readonly kind: 'http' | 'builtin' | 'mcp' | 'rest' | 'agent';
+  invoke(call: AdapterCall): Promise<AdapterAttempt>;
+}
+</script>
+<ol class="notes">
+  <li data-line="27">One method. An adapter returns <code>success</code>, <code>retryable</code> or <code>final</code>; the executor decides what to do with each (retry once, validate the result, give up). A new kind can’t accidentally skip a check because it never performs the checks.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/tools/services/tool-executor.service.ts" data-start="56">
+<script type="text/x-code">
+    const tool = await this.repo.findTool(toolKey);
+    if (!tool) return fail('TOOL_NOT_FOUND', `No tool "${toolKey}"`);
+    if (!tool.enabled) return fail('TOOL_DISABLED', `Tool "${toolKey}" is disabled`);
+    if (!tool.provider.enabled) return fail('PROVIDER_DISABLED', `Provider "${tool.provider.key}" is disabled`);
+    if (!this.access.canUseTool(ctx.clientId, tool)) return fail('TOOL_FORBIDDEN', `Client "${ctx.clientKey}" may not use "${toolKey}"`);
+    const adapter = this.adapters.get(tool.provider.kind);
+    if (!adapter) return fail('KIND_UNSUPPORTED', `No adapter for provider kind "${tool.provider.kind}"`);
+</script>
+<ol class="notes">
+  <li data-line="60">The live ExProf check ended here: <code>TOOL_FORBIDDEN</code>, <code>origin: 'vortex'</code>, zero bytes sent to MailMole.</li>
+  <li data-line="61">Adapters are a <code>Map</code> keyed by kind, built in the constructor (today only <code>[[http.kind, http]]</code>). <code>supportedKinds()</code> exposes the keys so the registry rejects <code>kind: "mcp"</code> at save time: “has no adapter yet”.</li>
+</ol>
+</figure>
+
+<div class="table-wrap"><table>
+  <tr><th>Kind</th><th>Calls</th><th>Status</th></tr>
+  <tr><td><code>http</code></td><td>The Vortex tool contract, HMAC-signed (MailMole, ExProf, any app)</td><td><span class="chip good">built</span> <code>HttpToolAdapter</code></td></tr>
+  <tr><td><code>builtin</code></td><td>An in-process function (time, allowlisted http-get)</td><td><span class="chip">planned</span></td></tr>
+  <tr><td><code>mcp</code></td><td>An MCP server; tools discovered with <code>tools/list</code></td><td><span class="chip">planned</span></td></tr>
+  <tr><td><code>rest</code></td><td>An existing REST API with a per-tool request mapping</td><td><span class="chip">planned</span></td></tr>
+  <tr><td><code>agent</code></td><td>Another Vortex agent as a tool</td><td><span class="chip warn">done differently</span> agent calls (S2) run sub-runs in the runtime, not through an adapter</td></tr>
+</table></div>
+
+<h3>The catalog</h3>
+<figure class="code" data-file="src/modules/registry/services/catalog.service.ts" data-start="25">
+<script type="text/x-code">
+  async forClient(client: { id: number; key: string }): Promise<Catalog> {
+    const usable = (await this.tools.usableToolsOf(client.id)).filter((t) => this.access.canUseTool(client.id, t));
+</script>
+<ol class="notes">
+  <li data-line="26"><code>GET /v1/catalog</code> (any valid key) answers “what can I call?” with the same <code>AccessPolicy</code>, so the catalog can never list a tool the executor would refuse.</li>
+</ol>
+</figure>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 7</span>The most important part: subjects across apps</h2>
+<p>A <b>subject</b> is the end user a run acts for, an opaque string from the calling app (<code>user:42</code>). Vortex passes it to tools in the <code>X-Vortex-Subject</code> header, never through the model. Today it only ever reaches the app that owns the tool, so its meaning is unambiguous.</p>
+<pre class="plain">Suppose sharing existed without anything else:
+
+ExProf runs an agent for ITS user 42  ──►  mailmole.threads.get   X-Vortex-Subject: user:42
+                                                    │
+MailMole resolves user:42 → MailMole's user 42 ──►  serves the mail of a COMPLETELY DIFFERENT PERSON</pre>
+<p>Same string, two apps, two people. So the plan makes a firm rule:</p>
+<div class="callout decision"><span class="t">Decision: grants ship only together with subject links</span>
+<ul style="margin:6px 0 0">
+  <li>Each tool declares <code>scope: user</code> (answers for one end user, like mail) or <code>service</code> (no user data: weather, FX rates).</li>
+  <li>A <code>user</code> tool called from another app needs an explicit, consented link: “ExProf user 42 is MailMole user 7”. Vortex sends the <b>owner’s</b> subject. No link → <code>SUBJECT_UNLINKED</code>, no call made.</li>
+  <li><code>service</code> tools never receive a user at all.</li>
+</ul>
+Built in Phase 1.5: only the <code>tools.scope</code> column (default <code>user</code>) and the single <code>AccessPolicy</code>. Grants and links are the second group, after Phase 2. Until then, cross-app use is simply forbidden.</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 8</span>Moving live data: expand → backfill → contract</h2>
+<p>The database already had rows: the <code>mailmole</code> provider, its two tools, and the two clients’ keys in env. Ownership had to move from text columns (<code>client_key</code>) to foreign keys (<code>owner_client_id</code>) <b>without losing anything</b>. One migration can’t do that: a new <code>NOT NULL</code> column fails on existing rows, and drizzle-kit would stop to ask interactively whether columns were renamed.</p>
+
+<pre class="plain">0002 EXPAND     add tables clients, client_api_keys, secrets
+                add NULLABLE owner_client_id / client_id, kind, secret_ref, config, tools.scope
+                       │ old columns still there, old code still works
+backfill (TS)   clients rows from CLIENT_KEYS (mailmole, exprof)
+                their existing key hashes imported as "legacy-…" keys with run + manage
+                owner_client_id ← look up client_key;  secret_ref ← 'env:' + secret_env_var
+                       │ written with the query builder, no SQL
+0003 CONTRACT   owner_client_id / client_id SET NOT NULL
+                DROP client_key, secret_env_var</pre>
+
+<figure class="code" data-file="drizzle/0002_expand_clients_keys_secrets.sql" data-start="41" data-lang="sql">
+<script type="text/x-code">
+ALTER TABLE "agent_runs" ADD COLUMN "client_id" bigint;--> statement-breakpoint
+ALTER TABLE "agents" ADD COLUMN "owner_client_id" bigint;--> statement-breakpoint
+ALTER TABLE "tool_providers" ADD COLUMN "owner_client_id" bigint;--> statement-breakpoint
+ALTER TABLE "tool_providers" ADD COLUMN "kind" "provider_kind" DEFAULT 'http' NOT NULL;--> statement-breakpoint
+ALTER TABLE "tool_providers" ADD COLUMN "secret_ref" text;--> statement-breakpoint
+ALTER TABLE "tool_providers" ADD COLUMN "config" jsonb DEFAULT '{}'::jsonb NOT NULL;--> statement-breakpoint
+ALTER TABLE "tools" ADD COLUMN "scope" "tool_scope" DEFAULT 'user' NOT NULL;--> statement-breakpoint
+</script>
+<ol class="notes">
+  <li data-line="41">Ownership columns are added <b>nullable</b>. Postgres can add them to a table with rows instantly; nothing breaks.</li>
+  <li data-line="44">Columns with a default can be <code>NOT NULL</code> right away: existing rows get <code>'http'</code>. No backfill needed for these.</li>
+  <li data-line="47">Every existing tool becomes <code>scope: user</code>, the safe default (it receives a subject).</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="drizzle/0003_contract_owner_fks.sql" data-start="1" data-lang="sql">
+<script type="text/x-code">
+DROP INDEX "agent_runs_client_created_idx";--> statement-breakpoint
+DROP INDEX "agent_runs_client_subject_created_idx";--> statement-breakpoint
+ALTER TABLE "agent_runs" ALTER COLUMN "client_id" SET NOT NULL;--> statement-breakpoint
+ALTER TABLE "agents" ALTER COLUMN "owner_client_id" SET NOT NULL;--> statement-breakpoint
+ALTER TABLE "tool_providers" ALTER COLUMN "owner_client_id" SET NOT NULL;--> statement-breakpoint
+ALTER TABLE "agent_runs" DROP COLUMN "client_key";--> statement-breakpoint
+ALTER TABLE "agents" DROP COLUMN "client_key";--> statement-breakpoint
+ALTER TABLE "tool_providers" DROP COLUMN "client_key";--> statement-breakpoint
+ALTER TABLE "tool_providers" DROP COLUMN "secret_env_var";
+</script>
+<ol class="notes">
+  <li data-line="3">Only safe <b>after</b> the backfill filled every row. If a row was missed, this statement fails and the migration stops: loud, not silent.</li>
+  <li data-line="6">The old text columns go last. On a fresh database (no rows) <code>0002 → 0003</code> simply apply back to back.</li>
+</ol>
+</figure>
+<p>Both files are <b>generated</b> by drizzle-kit from <code>schema.ts</code>; the backfill was a one-off TypeScript script using the query builder (the no-raw-SQL rule from Phase 1). The pattern is now the documented way to change any column holding data (<code>docs/database.md</code>).</p>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 9</span>Onboarding app #3, and what moved where</h2>
+<figure class="code" data-lang="text" data-title="docs/api.md § Onboarding a new app">
+<script type="text/x-code">
+# platform admin (2 calls)
+PUT  /v1/admin/clients/acme          {"name":"Acme"}
+POST /v1/admin/clients/acme/keys     {"scopes":["run","manage"]}   → vx_… (shown once)
+
+# the app team, with its own key
+openssl rand -base64 48 > signing.txt            # also configured in the app's tool server
+./scripts/set-secret.sh tool-signing < signing.txt
+./scripts/apply-manifest.sh vortex.manifest.json --plan
+./scripts/apply-manifest.sh vortex.manifest.json
+GET  /v1/catalog                                 → sees only acme's tools
+
+# the app's backend, with a run-only key
+POST /v1/runs {"agent":"acme.summarizer","subject":"user:7","inputs":{…}}
+</script>
+<ol class="notes">
+  <li data-line="2">The only steps that need the platform admin. Everything after is self-service, confined to the <code>acme</code> namespace.</li>
+  <li data-line="7">The same random value goes into the app’s tool server config (MailMole: <code>VORTEX_TOOL_SECRET</code>), so both sides can compute the HMAC.</li>
+  <li data-line="13">A separate key with only <code>run</code> for the backend: least privilege.</li>
+</ol>
+</figure>
+
+<div class="table-wrap"><table>
+  <tr><th>Your environment</th><th>Change</th></tr>
+  <tr><td>Vortex <code>.env</code></td><td><code>CLIENT_KEYS</code> removed (now in the DB). <code>TOOLS_SECRET_MAILMOLE</code> removed (now a <code>db:</code> secret). <code>SECRETS_ENCRYPTION_KEY</code> added: <b>don’t lose or change it</b>.</td></tr>
+  <tr><td>Keys</td><td>Your existing MailMole and ExProf dev keys kept working, imported with <code>run</code> + <code>manage</code>.</td></tr>
+  <tr><td>MailMole</td><td>New <code>mailmole-backend/vortex.manifest.json</code>; its secret stored with its own key.</td></tr>
+  <tr><td>Tests</td><td>The e2e tests remove everything they create, so only <code>mailmole</code> and <code>exprof</code> remain in the DB.</td></tr>
+</table></div>
+
+<h2>Trade-offs and limits</h2>
+<ul>
+  <li><b>30 s revocation window on other instances.</b> The key cache saves a DB query per request; a revoked key or suspended client can work for up to 30 s on an instance that didn’t make the change. A shared cache (Redis) or pub/sub invalidation would close it.</li>
+  <li><b>One encryption key for everything.</b> <code>SECRETS_ENCRYPTION_KEY</code> encrypts every app’s secrets (and later transcripts). No per-row data keys, no KMS, no rotation tool yet. Lose it and every <code>db:</code> secret is gone; leak it together with the DB and every secret is exposed.</li>
+  <li><b>Ownership from the key string</b> is simple and fast but rigid: a client key can never contain <code>-</code>, and keys can’t be renamed.</li>
+  <li><b>No sharing yet.</b> Owner-only is safe but means two apps can’t share a tool until grants + subject links exist.</li>
+  <li><b>Apply never deletes.</b> Safe, but stale resources pile up unless someone disables them; <code>notInManifest</code> is the reminder.</li>
+  <li><b>Only the admin issues keys</b> (for now). App #3 still needs a human for its first key.</li>
+</ul>
+
+<h2>Related concepts</h2>
+<div class="table-wrap"><table>
+  <tr><th>Concept</th><th>How it relates</th></tr>
+  <tr><td>API keys vs JWT</td><td>A JWT is self-contained and can’t be revoked before it expires without a deny list. A DB-backed API key is revoked by setting <code>revoked_at</code>. Vortex callers are backends, not browsers, so long-lived revocable keys fit.</td></tr>
+  <tr><td>Scopes vs RBAC</td><td>Scopes are coarse permissions on a key (<code>run</code>/<code>manage</code>). RBAC (roles per person) was deliberately left out of v1; the namespace already confines what a manage key can touch.</td></tr>
+  <tr><td>Multi-tenancy</td><td>A client is a tenant. Isolation is enforced in code (every query scoped by <code>client.id</code>, 404 for others), not by separate databases.</td></tr>
+  <tr><td>Manifest vs Terraform</td><td>Same idea: declarative desired state, a plan/diff, then apply. Unlike Terraform, apply never destroys.</td></tr>
+  <tr><td>AAD vs encrypting the owner into the plaintext</td><td>AAD binds context without storing it in the ciphertext; the check is cryptographic (the tag), not an <code>if</code> someone could forget.</td></tr>
+  <tr><td>Expand/contract</td><td>The standard zero-downtime schema change: old and new shapes coexist during the move, so code and data can migrate in separate steps.</td></tr>
+</table></div>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>ExProf asks <code>GET /v1/registry/providers/mailmole</code>. Why 404 and not 403?</summary><div>A 403 would confirm that <code>mailmole</code> exists. Reads of other clients’ resources answer exactly like missing ones, so a client learns nothing about the others. Writes outside the namespace are 403 <code>NAMESPACE_FORBIDDEN</code>, because the key’s own namespace is the only thing revealed.</div></details>
+<details class="check"><summary>Why must client keys not contain <code>-</code>?</summary><div>The owner of a provider key is the part before the first <code>-</code>. If <code>mailmole-x</code> were a valid client, provider <code>mailmole-x</code> could belong to either <code>mailmole</code> or <code>mailmole-x</code>, and one client could claim another’s namespace.</div></details>
+<details class="check"><summary>Someone with DB write access copies MailMole’s <code>tool-signing</code> row and sets <code>owner_client_id</code> to ExProf. What happens when ExProf’s provider uses <code>db:tool-signing</code>?</summary><div><code>open()</code> is called with AAD <code>"&lt;exprofId&gt;:tool-signing"</code>, but the row was sealed with <code>"&lt;mailmoleId&gt;:tool-signing"</code>. The GCM tag check fails, <code>open</code> returns <code>null</code>, and the tool call fails with <code>SECRET_MISSING</code>. Nothing is signed with MailMole’s key.</div></details>
+<details class="check"><summary>Why can’t an app use <code>secretRef: "env:DATABASE_URL"</code>?</summary><div><code>env:</code> reads Vortex’s own process environment. An app could point it at any Vortex env var and use it as an HMAC key against its own server, learning about Vortex’s secrets. Apps may only reference their own <code>db:</code> secrets; <code>env:</code> is admin-only.</div></details>
+<details class="check"><summary>Why do grants and subject links have to ship together?</summary><div>Subjects are per-app strings. Without a link, a shared <code>user</code>-scoped tool would read another app’s <code>user:42</code> as its own user 42, a different person: a data leak. A link maps “app A user 42 → app B user 7” with consent; without one the call stops with <code>SUBJECT_UNLINKED</code>.</div></details>
+<details class="check"><summary>Why three migration steps instead of one?</summary><div>A new <code>NOT NULL</code> owner column can’t be added to tables that already have rows (no value to put in), and drizzle-kit would ask interactively whether dropped/added columns are renames. Expand (nullable) → backfill (fill values) → contract (set NOT NULL, drop old) keeps every row and key.</div></details>
+
+<h2>Decisions</h2>
+<div class="table-wrap"><table>
+  <tr><th>Decision</th><th>Who / when</th><th>Why</th></tr>
+  <tr><td>Design for N apps with one center; do it as Phase 1.5, before agents</td><td>You, 2026-11-21 (“think it for common”, then “go with next”)</td><td>Phase 2’s tables (agents, runs) depend on ownership; migrating with 1 provider and 0 agents was cheap</td></tr>
+  <tr><td>Scoped self-service, central enforcement</td><td>Plan §7, approved with the plan</td><td>Apps manage their own namespace; the rules live once, in Vortex</td></tr>
+  <tr><td>Grants only together with subject links</td><td>Plan §7</td><td>Prevents cross-app user data leaks</td></tr>
+  <tr><td>Adapters change transport, never guarantees</td><td>Plan §7</td><td>Every kind passes the same access, validation, size and retry rules</td></tr>
+  <tr><td>Secrets never readable; <code>env:</code> admin-only</td><td>Plan §7</td><td>No API can leak a secret; apps can’t read Vortex’s env</td></tr>
+  <tr><td>Client keys can’t contain <code>-</code></td><td>Found while building (deviation)</td><td>Unambiguous provider ownership</td></tr>
+  <tr><td>Platform-owned providers deferred; owners NOT NULL</td><td>While building (deviation)</td><td>They come with built-in tools and grants, likely as a reserved owner</td></tr>
+  <tr><td>Only the admin issues keys, for now</td><td>While building (deviation)</td><td>Smallest safe step</td></tr>
+  <tr><td>Expand → backfill → contract for columns with data</td><td>While building; now a repo rule (CLAUDE.md)</td><td>No lost rows or keys</td></tr>
+</table></div>
+
+<h2>Where to read more</h2>
+<ul>
+  <li><a href="../../plans/platform-generalization.md">plans/platform-generalization.md</a>: the audit (G1–G10), the model, the outcome of the first group, decisions</li>
+  <li><a href="../architecture.md">docs/architecture.md</a> § Concepts, § Access rules · <a href="../api.md">docs/api.md</a> § Registry, § Manifest, § Onboarding a new app</li>
+  <li><a href="../database.md">docs/database.md</a> § Changing columns that hold data</li>
+  <li>Code: <a href="../../src/modules/clients/">src/modules/clients/</a> · <a href="../../src/modules/secrets/secrets.service.ts">secrets.service.ts</a> · <a href="../../src/common/crypto/sealed-box.ts">sealed-box.ts</a> · <a href="../../src/modules/registry/services/registry.service.ts">registry.service.ts</a> · <a href="../../src/modules/registry/services/manifest.service.ts">manifest.service.ts</a> · <a href="../../src/modules/tools/services/access-policy.service.ts">access-policy.service.ts</a></li>
+  <li>Migrations: <a href="../../drizzle/0002_expand_clients_keys_secrets.sql">0002_expand_clients_keys_secrets.sql</a> · <a href="../../drizzle/0003_contract_owner_fks.sql">0003_contract_owner_fks.sql</a> · scripts: <a href="../../scripts/set-secret.sh">set-secret.sh</a>, <a href="../../scripts/apply-manifest.sh">apply-manifest.sh</a></li>
+</ul>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

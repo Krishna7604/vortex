@@ -1,0 +1,1192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phase 1 Tools · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<body data-chapter="02-phase1-tools">
+<main class="content">
+
+<div class="eyebrow">Chapter 02 · v1: agents with tools · Phase 1</div>
+<h1>Tools: Vortex calls an app, and the app can prove it was Vortex</h1>
+<p class="lede">An agent is only as useful as the data it can reach. Phase 1 lets apps register their endpoints as <b>tools</b>, and gives Vortex one careful way to call them: every request is signed, scoped to one user, size-limited and checked against a schema. Along the way, raw SQL left the codebase for good.</p>
+<div class="meta">
+  <span class="chip good">Built 2026-11-20</span>
+  <span class="chip">Vortex 53 unit · 35 e2e · MailMole 102 passing</span>
+  <span class="chip">migration 0001_drop_check_constraints</span>
+  <span class="chip accent">plans/agent-runtime-v1.md § 6, Phase 1</span>
+</div>
+
+<div class="ask">
+  <p>“ok start with phase 1 and i think we are using drizzle to make in order to make that us not writting the sql commands in code, but stil we are writing, can we avoid that from now?”</p>
+  <p>“tell how does that tool providers and admin module will work”</p>
+  <p class="small muted" style="font-style:normal">Two messages on 2026-11-20: the go-ahead for Phase 1 (with the no-raw-SQL request), then the question this chapter’s explanation answers.</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was built</h2>
+<div class="built">
+  <div><b>Tool executor</b><p>The only way Vortex calls a tool. Owner check, args validation, signing, timeout, one retry, 1 MB cap, result validation. Never throws.</p></div>
+  <div><b>Signed tool contract</b><p><code>docs/tool-contract.md</code>: headers, the HMAC over tool key + client + subject + body hash, a shared test vector, error codes.</p></div>
+  <div><b>Admin API</b><p>Register and list providers and tools; a test-call endpoint (off in production). Every rule violation listed in one 422.</p></div>
+  <div><b>MailMole tools</b><p><code>threads.get</code> and <code>threads.search</code>, behind a signature guard, scoped to the signed user, restricted mail never returned.</p></div>
+  <div><b>AiEligibilityService</b><p>MailMole’s one restricted-contact gate. It also fixed a real leak: category summaries sent restricted threads to the LLM.</p></div>
+  <div><b>No raw SQL</b><p>Query builder only. CHECK constraints dropped (migration <code>0001</code>), rules moved to validators, and a test fails the build on any raw SQL.</p></div>
+</div>
+
+<h3>Real calls, Vortex → MailMole, on your data</h3>
+<div class="table-wrap"><table>
+  <tr><th>Call</th><th>Result</th></tr>
+  <tr><td><code>threads.get</code> thread 1147 as <code>user:1</code></td><td><span class="chip good">ok</span> real thread returned, 80 ms</td></tr>
+  <tr><td>restricted thread 151</td><td><code>RESTRICTED</code></td></tr>
+  <tr><td>user 2’s thread 1242, asked as <code>user:1</code></td><td><code>NOT_FOUND</code> (looks the same as missing)</td></tr>
+  <tr><td>unknown user</td><td><code>SUBJECT_INVALID</code></td></tr>
+  <tr><td>called as client <code>exprof</code></td><td><code>TOOL_FORBIDDEN</code>, MailMole never contacted</td></tr>
+  <tr><td>keyword search</td><td>real matches; thread 151 never appears, even searched by words from its own subject</td></tr>
+</table></div>
+
+<div class="callout warn"><span class="t">Then and now: Phase 1.5 generalized this the next day</span>
+The ideas in this chapter are unchanged, but some names moved. The code below is the code <b>today</b>; notes say what Phase 1 had.
+<ul>
+  <li>Phase 1’s <code>ProvidersAdminService</code> / <code>ToolsAdminService</code> became one <code>RegistryService</code>, shared by the admin routes and the apps’ own <code>/v1/registry</code> routes.</li>
+  <li><code>secret_env_var</code> (<code>TOOLS_SECRET_MAILMOLE</code>) became <code>secret_ref</code>: <code>db:tool-signing</code> for MailMole (encrypted in Vortex’s database), <code>env:NAME</code> for the admin only.</li>
+  <li>The executor’s fetch moved into an <code>HttpToolAdapter</code> (one adapter per provider kind), and the owner check into <code>AccessPolicy</code>.</li>
+  <li><code>scripts/seed-mailmole-tools.sh</code> was replaced by MailMole’s <code>vortex.manifest.json</code> + <code>scripts/apply-manifest.sh</code>.</li>
+  <li>The test-call body field <code>clientKey</code> is now <code>client</code>; <code>threads.get</code> allows up to 15 messages (was 10).</li>
+</ul></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 1</span>No raw SQL</h2>
+<p>You noticed that “using Drizzle” still left SQL text in the code. There were three places: the health check, one e2e test, and the <b>12 CHECK constraints</b> in the schema. The first two became query-builder calls. The third couldn’t.</p>
+
+<h3>Why the CHECK constraints had to go</h3>
+<p>Drizzle’s <code>check()</code> only accepts a <code>sql`…`</code> template. Building the condition from Drizzle’s operators instead (<code>eq</code>, <code>or</code>) made drizzle-kit 0.31 write invalid DDL with a placeholder in it (<code>"source" = $1</code>), which Postgres rejects. Tested, not guessed. So the constraints were dropped, and their rules moved into the code that saves things.</p>
+
+<div class="tabs">
+  <section data-tab="Before: rules in Postgres">
+    <figure class="code" data-file="drizzle/0000_init.sql" data-start="100" data-lang="sql">
+<script type="text/x-code">
+	CONSTRAINT "agents_key_namespace_chk" CHECK (starts_with("agents"."key", "agents"."client_key" || '.')),
+	CONSTRAINT "agents_json_output_has_schema_chk" CHECK ("agents"."output_mode" <> 'JSON' OR "agents"."output_schema" IS NOT NULL),
+	CONSTRAINT "agents_revision_positive_chk" CHECK ("agents"."revision" > 0)
+</script>
+<ol class="notes">
+  <li data-line="100">An agent’s key must start with its client’s name. Correct, but written as SQL.</li>
+  <li data-line="101">A JSON agent must have an output schema.</li>
+</ol>
+</figure>
+  </section>
+  <section data-tab="After: migration 0001">
+    <figure class="code" data-file="drizzle/0001_drop_check_constraints.sql" data-start="10" data-lang="sql">
+<script type="text/x-code">
+ALTER TABLE "agents" DROP CONSTRAINT "agents_key_namespace_chk";--> statement-breakpoint
+ALTER TABLE "agents" DROP CONSTRAINT "agents_json_output_has_schema_chk";--> statement-breakpoint
+ALTER TABLE "agents" DROP CONSTRAINT "agents_revision_positive_chk";
+</script>
+<ol class="notes">
+  <li data-line="10">Generated by drizzle-kit from the schema change. Migration files are the only SQL left in the repo, and nobody writes them by hand. The same rules now run in the admin validators (this chapter: providers and tools; Phase 2: agents).</li>
+</ol>
+</figure>
+  </section>
+</div>
+
+<h3>A test that keeps it that way</h3>
+<figure class="code" data-file="src/common/__tests__/no-raw-sql.spec.ts" data-start="7">
+<script type="text/x-code">
+const ROOTS = ['src', '__tests__'];
+const FORBIDDEN: { pattern: RegExp; why: string }[] = [
+  { pattern: /\bsql`/, why: 'sql`` template' },
+  { pattern: /\bsql\.(raw|join|empty|placeholder)\b/, why: 'sql.* helper' },
+  { pattern: /import\s*\{[^}]*\bsql\b[^}]*\}\s*from\s*['"]drizzle-orm/, why: 'imports sql from drizzle-orm' },
+  { pattern: /\b(db|tx|this\.db)\.execute\(/, why: 'db.execute() runs raw SQL' },
+  { pattern: /\b(pool|client)\.query\(/, why: 'raw pg query' },
+];
+
+function files(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    return statSync(path).isDirectory() ? files(path) : path.endsWith('.ts') ? [path] : [];
+  });
+}
+
+describe('no raw SQL in code', () => {
+  const self = relative(process.cwd(), new URL(import.meta.url).pathname);
+  const sources = ROOTS.flatMap(files).filter((f) => f !== self);
+
+  it('scans some files', () => expect(sources.length).toBeGreaterThan(10));
+
+  it.each(FORBIDDEN)('no $why', ({ pattern }) => {
+    const offenders = sources.filter((f) => pattern.test(readFileSync(f, 'utf8')));
+    expect(offenders).toEqual([]);
+  });
+</script>
+<ol class="notes">
+  <li data-line="7">Scans application code and the e2e tests. <code>drizzle/</code> is not scanned: generated migrations are allowed to be SQL.</li>
+  <li data-line="9">The <code>sql`…`</code> tagged template, Drizzle’s escape hatch for raw SQL.</li>
+  <li data-line="11">Even <b>importing</b> <code>sql</code> fails. That catches uses the other patterns might miss.</li>
+  <li data-line="12"><code>db.execute(…)</code> runs a raw statement; <code>pool.query(…)</code> (line 13) bypasses Drizzle completely.</li>
+  <li data-line="24">The test file itself contains these patterns as regexes, so it skips itself.</li>
+  <li data-line="27">A guard against a broken scan: if the path were wrong and zero files were read, every other test would pass vacuously.</li>
+  <li data-line="30">One test per pattern, each listing the offending files. A violation was planted on purpose to confirm it fails. The rule is also written in <code>CLAUDE.md</code>.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/health/health.service.ts" data-start="21">
+<script type="text/x-code">
+      // Cheapest query-builder round trip: count on a table with a handful of rows.
+      await this.db.$count(toolProviders);
+</script>
+<ol class="notes"><li data-line="22">The health check’s hand-written query became <code>$count(tool_providers)</code>: still one cheap round trip, now through the query builder.</li></ol>
+</figure>
+
+<div class="callout"><span class="t">What the database still enforces</span>Types, NOT NULL, UNIQUE, foreign keys and enums: everything Drizzle’s builders can express. Business rules (key namespaces, input source fields, <code>expose_as</code> format…) are checked before every write. The cost: a manual <code>INSERT</code> in a database console bypasses them. <code>docs/database.md</code> § Rules lists which service enforces each rule.</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 2</span>The problem: four questions</h2>
+<p>An agent in Vortex needs MailMole’s data. That raises four questions:</p>
+<ol>
+  <li><b>Where</b> is the data? Vortex has to know MailMole’s URL and the endpoint for each tool.</li>
+  <li><b>What shape</b> is it? The model needs argument schemas, and Vortex needs result schemas to check the answers.</li>
+  <li><b>How does MailMole know</b> a request really came from Vortex, and on behalf of which user?</li>
+  <li><b>Who may use what?</b> ExProf must never read MailMole mail.</li>
+</ol>
+<p>Hard-coding these in Vortex would mean a redeploy for every new tool. So <b>providers and tools are data</b>, registered through an API, and <b>every call is signed</b>.</p>
+
+<div class="table-wrap"><table>
+  <tr><th>Concept</th><th>One-line meaning</th><th>Table</th></tr>
+  <tr><td><b>Tool provider</b></td><td>A product service that hosts tools: its URL, owner client, which secret to sign with</td><td><code>tool_providers</code></td></tr>
+  <tr><td><b>Tool</b></td><td>One endpoint on a provider: path, description, args and result schemas</td><td><code>tools</code></td></tr>
+  <tr><td><b>Admin module</b></td><td>The API to register and inspect them</td><td>writes both</td></tr>
+  <tr><td><b>Tool executor</b></td><td>The one component that calls tools</td><td>reads both</td></tr>
+</table></div>
+
+<h3>Two moments in a tool’s life</h3>
+<p>They are separate on purpose. Setup is rare and done by an admin (now: by the app’s manifest). Calls happen on every run, automatically.</p>
+<pre class="plain">SETUP TIME (rare, admin)                         CALL TIME (every run, automatic)
+"Teach Vortex where tools are and what           "Call this tool for this user, safely"
+ they look like"
+
+ admin ──PUT──► AdminModule ──► tool_providers    ToolExecutor ──signed POST──► MailMole
+                (validate)       tools              (reads those rows)           (verifies, scopes,
+                                                                                  filters, answers)</pre>
+
+<div class="map" data-hint="Click a box. Three parts, three jobs: the admin module decides what may EXIST, the executor decides what may HAPPEN on each call, MailMole decides what data LEAVES.">
+  <div class="map-grid">
+    <div class="map-label">Setup time</div>
+    <div class="map-row">
+      <button class="node app">Admin / seed script<small>admin key</small><span class="info"><p>In Phase 1, <code>scripts/seed-mailmole-tools.sh</code> called <code>PUT /v1/admin/providers/mailmole</code> and <code>PUT /v1/admin/tools/…</code> with curl. Today MailMole applies its own <code>vortex.manifest.json</code> with its <code>manage</code> key, through the same rules.</p></span></button>
+      <button class="node core new">Admin module<small>guard → zod → RegistryService</small><span class="info"><p>Checks every provider and tool against rules that each block a specific failure (URL shape, secret reference, identity-like argument names, schema typos…). Collects <b>all</b> problems into one <code>422 DEFINITION_INVALID</code>. Never stores a secret.</p></span></button>
+      <button class="node store">tool_providers · tools<small>Postgres</small><span class="info"><p>The rows from chapter 01. Written by an upsert (<code>insert … onConflictDoUpdate</code>, no SQL text). No DELETE in v1: you disable with <code>enabled: false</code>, because agent mappings will reference tools by foreign key.</p></span></button>
+    </div>
+    <div class="map-arrow">▼ rows read at call time</div>
+    <div class="map-label">Call time</div>
+    <div class="map-row">
+      <button class="node core new">ToolExecutorService<small>the only caller</small><span class="info"><p>access → args validation → adapter (sign, POST, timeout, retry once on transient errors, 1 MB cap) → result validation. Returns <code>{ ok, result }</code> or <code>{ ok: false, code, origin }</code>. Never throws. Phase 2 (prefetched inputs) and Phase 3 (model tool calls) both go through it.</p></span></button>
+      <button class="node app new">MailMole agent-tools<small>signature guard + tools</small><span class="info"><p>Verifies the HMAC over the <b>raw</b> body bytes, the timestamp, client and tool. Resolves <code>user:1</code> to a user, scopes every query to that user, removes restricted mail, answers in the contract shape <code>{ result }</code> / <code>{ error }</code>.</p></span></button>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 3</span>Setup time: registering a provider and its tools</h2>
+<p>When the seed script ran <code>PUT /v1/admin/providers/mailmole</code>, the request passed through these layers in order:</p>
+<pre class="plain">HTTP PUT /v1/admin/providers/mailmole   (Authorization: Bearer &lt;admin key&gt;)
+  │
+  ├─ [Nest] LoggerMiddleware                        logs method / url / status / ms
+  ├─ [Nest] AdminAuthGuard            (guard)       sha256(key) == ADMIN_KEY_HASH ?  else 401
+  ├─ [Nest] ZodValidationPipe         (pipe)        :key is a valid slug? body has exactly the allowed fields?  else 400
+  ├─ RegistryAdminController.upsertProvider         thin: hands key + body to the service
+  ├─ RegistryService.upsertProvider                 business rules → 422 with every problem listed
+  ├─ ToolsRepository.upsertProvider                 insert … onConflictDoUpdate (no SQL text)
+  └─ [Nest] HttpExceptionFilter       (on error)    { statusCode, error, message }</pre>
+
+<div class="callout"><span class="t">What Nest does vs what our code does</span>Nest fixes the <b>order</b>: middleware, then guards, then interceptors, then pipes, then the handler, then exception filters if something throws. We supply the guard, pipe, service and filter. That order is why a request without the admin key never reaches validation: the guard throws first, so nobody learns anything about the body rules without the key.</div>
+
+<figure class="code" data-file="src/modules/admin/controllers/registry-admin.controller.ts" data-start="92">
+<script type="text/x-code">
+  @Put('providers/:key')
+  upsertProvider(
+    @Param('key', new ZodValidationPipe(providerKeyParam)) key: string,
+    @Body(new ZodValidationPipe(adminProviderBody)) body: z.output<typeof adminProviderBody>,
+  ): Promise<ProviderView> {
+    const { owner, ...rest } = body;
+    return this.registry.upsertProvider(ADMIN, key, rest, owner);
+  }
+</script>
+<ol class="notes">
+  <li data-line="94">A pipe on the <b>parameter</b>: <code>mailmole</code> must match <code>PROVIDER_KEY_PATTERN</code> (<code>&lt;client&gt;</code> or <code>&lt;client&gt;-&lt;name&gt;</code>).</li>
+  <li data-line="95">A pipe on the <b>body</b>: zod with <code>.strict()</code>, so an unknown field (a typo like <code>timeoutMS</code>) is a 400, not silently ignored. Defaults are filled in here (<code>kind: 'http'</code>, <code>timeoutMs: 5000</code>).</li>
+  <li data-line="98">The controller is thin on purpose. <code>ADMIN</code> is the actor: the same <code>RegistryService</code> serves the apps’ own <code>/v1/registry</code> routes with <code>{ kind: 'client' }</code>, and the rules are identical. (Phase 1 had <code>ProvidersController</code> → <code>ProvidersAdminService</code>; Phase 1.5 merged them.)</li>
+</ol>
+</figure>
+
+<h3>Provider rules</h3>
+<figure class="code" data-file="src/modules/registry/services/registry.service.ts" data-start="122">
+<script type="text/x-code">
+  async upsertProvider(actor: Actor, key: string, body: ProviderBody, declaredOwner?: string): Promise<ProviderView> {
+    const owner = await this.ownerFor(actor, key, declaredOwner);
+    const existing = await this.repo.findProvider(key);
+    if (existing && existing.ownerClientId !== owner.id) {
+      throw new ConflictException({ code: 'OWNER_IMMUTABLE', message: `Provider "${key}" belongs to "${existing.owner.key}"` });
+    }
+    const { problems, value } = await this.prepareProvider(actor, owner, key, body);
+    if (problems.length) throw invalid(problems);
+    await this.repo.upsertProvider(value);
+    return this.getProvider(actor, key);
+  }
+</script>
+<ol class="notes">
+  <li data-line="123">Owner from the key: <code>mailmole-crm</code> belongs to <code>mailmole</code> (client keys never contain <code>-</code>). An app may only touch its own namespace; the admin may act for any client, but the client must exist.</li>
+  <li data-line="125"><b>A provider with tools can’t change owner.</b> Otherwise one edit could hand all of MailMole’s tools, and its users’ data, to another client. A 409 <code>OWNER_IMMUTABLE</code>.</li>
+  <li data-line="128">All checks run and <b>collect</b> problems; nothing is thrown midway.</li>
+  <li data-line="129">One <code>422 DEFINITION_INVALID</code> with the full list. You fix everything in one round instead of one error at a time.</li>
+  <li data-line="131">The response is a <b>view</b>: it reports <code>secretAvailable: true/false</code>, never the secret.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/registry/services/registry.service.ts" data-start="103">
+<script type="text/x-code">
+  // secret_ref rules: clients may only reference their own stored secrets ('db:');
+  // 'env:' reads Vortex's process env, so only the platform admin may use it.
+  private async secretRefProblems(actor: Actor, owner: Client, ref: string): Promise<string[]> {
+    const parsed = SecretsService.parseRef(ref);
+    if (!parsed) return ['secretRef: must be "db:<secret name>" or (admin only) "env:<ENV_VAR>"'];
+    if (parsed.kind === 'env') {
+      if (actor.kind !== 'admin') return ['secretRef: "env:" references are reserved for the platform admin; store a secret and use "db:<name>"'];
+      const value = this.secrets.envValue(parsed.name);
+      if (!value) return [`secretRef: env var ${parsed.name} is not set in Vortex's environment`];
+      if (Buffer.byteLength(value) < 32) return [`secretRef: env var ${parsed.name} must hold at least 32 bytes`];
+      return [];
+    }
+    if (!this.secrets.dbSecretsEnabled) return ['secretRef: database secrets are disabled (SECRETS_ENCRYPTION_KEY unset)'];
+    if (!(await this.secrets.exists(owner.id, parsed.name))) return [`secretRef: client "${owner.key}" has no secret "${parsed.name}"`];
+    return [];
+  }
+</script>
+<ol class="notes">
+  <li data-line="106">The row stores a <b>reference</b> to a secret. A database dump, backup or debug query never contains the signing key.</li>
+  <li data-line="109"><code>env:</code> reads Vortex’s own process environment, so only the platform admin may use it. Phase 1 had only this form (<code>secretEnvVar: 'TOOLS_SECRET_MAILMOLE'</code>, which had to be <code>UPPER_SNAKE</code>).</li>
+  <li data-line="111">The variable must be <b>set</b>. Registering a provider whose every call would fail with <code>SECRET_MISSING</code> is caught now, not at the first run.</li>
+  <li data-line="112">At least 32 bytes. A short HMAC key is guessable. Generate with <code>openssl rand -base64 48</code>.</li>
+  <li data-line="116">Since Phase 1.5: <code>db:&lt;name&gt;</code> must name a secret this client stored with <code>PUT /v1/registry/secrets/:name</code>. MailMole uses <code>db:tool-signing</code>.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/registry/services/registry.service.ts" data-start="219">
+<script type="text/x-code">
+/** http(s) only, no credentials/query/fragment, no trailing slash. */
+function normalizeBaseUrl(raw: string, problem: (m: string) => void): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    problem('baseUrl: not a valid URL');
+    return undefined;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') problem('baseUrl: must be http or https');
+  if (url.username || url.password) problem('baseUrl: must not contain credentials');
+  if (url.search || url.hash) problem('baseUrl: must not contain a query or fragment');
+  return `${url.origin}${url.pathname}`.replace(/\/+$/, '');
+}
+</script>
+<ol class="notes">
+  <li data-line="228"><code>ftp://</code>, <code>file://</code> and friends are refused: Vortex only speaks the HTTP tool contract.</li>
+  <li data-line="229"><code>https://user:pass@host</code> would store credentials in the database.</li>
+  <li data-line="230">A <code>?query</code> or <code>#hash</code> would break when <code>tool.path</code> is appended.</li>
+  <li data-line="231">The trailing slash is removed, so <code>base + '/threads.get'</code> never becomes <code>//threads.get</code>.</li>
+</ol>
+</figure>
+
+<h3>Tool rules</h3>
+<figure class="code" data-file="src/modules/registry/services/registry.service.ts" data-start="72">
+<script type="text/x-code">
+  prepareTool(providerKey: string, key: string, body: Omit<ToolBody, 'provider'>, pathPrefix = ''): { problems: string[]; value: PreparedTool } {
+    const p = (m: string) => `${pathPrefix}${m}`;
+    const problems: string[] = [];
+    if (!key.startsWith(`${providerKey}.`)) problems.push(p(`key: must start with "${providerKey}."`));
+    if (!TOOL_PATH_PATTERN.test(body.path)) problems.push(p('path: must start with "/" and contain only URL-safe characters'));
+    problems.push(...this.schemas.checkSchema(body.argsSchema).map((m) => p(`argsSchema: ${m}`)));
+    if (body.argsSchema.type !== 'object') problems.push(p('argsSchema: top-level "type" must be "object" (LLM tool parameters are objects)'));
+    const props = body.argsSchema.properties;
+    if (props && typeof props === 'object') {
+      for (const name of Object.keys(props)) {
+        if (FORBIDDEN_ARG_NAME.test(name)) {
+          problems.push(p(`argsSchema: property "${name}" looks like a user identity; tools get the user from X-Vortex-Subject`));
+        }
+      }
+    }
+    problems.push(...this.schemas.checkSchema(body.resultSchema).map((m) => p(`resultSchema: ${m}`)));
+    return {
+      problems,
+      value: {
+        key,
+        path: body.path,
+        description: body.description,
+        scope: body.scope,
+        argsSchema: body.argsSchema,
+        resultSchema: body.resultSchema,
+        maxResultChars: body.maxResultChars,
+        enabled: body.enabled,
+      },
+    };
+  }
+</script>
+<ol class="notes">
+  <li data-line="75">The key starts with its provider: <code>mailmole.threads.get</code>. Tool names can’t lie about their owner.</li>
+  <li data-line="76">The path starts with <code>/</code> and uses URL-safe characters only, so nothing can be injected into the URL when it’s joined to <code>baseUrl</code>.</li>
+  <li data-line="77">The schema must compile as JSON Schema 2020-12 in <b>strict</b> mode (next figure). <code>p(...)</code> prefixes each problem, so a manifest with ten tools says which tool has which problem.</li>
+  <li data-line="78">LLM tool-calling APIs require the parameters to be an object. Caught when you save, not in the middle of a run.</li>
+  <li data-line="82"><b>No argument named like an identity.</b> This turns “the user id never travels in arguments” from a habit into a rule. If a tool accepted <code>userId</code>, a prompt injection could make the model fetch another user’s mail. Rejecting it at save time makes that design impossible.</li>
+  <li data-line="87">The result schema compiles too. Every result will be validated against it.</li>
+  <li data-line="88">Problems <b>and</b> the cleaned value come back together. <code>upsertTool</code> throws if there are problems; manifest apply collects them across every tool first.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/tools/constants/tools.constants.ts" data-start="27">
+<script type="text/x-code">
+/**
+ * Arg names that look like a user/tenant identity. Tools get the user from
+ * the signed X-Vortex-Subject header, never from model-controlled args.
+ */
+export const FORBIDDEN_ARG_NAME = /^(subject|user_?id|userid|client(_?key)?|tenant(_?id)?|account_?id)$/i;
+</script>
+<ol class="notes"><li data-line="31">Matches <code>subject</code>, <code>userId</code>, <code>user_id</code>, <code>client</code>, <code>clientKey</code>, <code>tenantId</code>, <code>accountId</code>… case-insensitive. The user always comes from the signed <code>X-Vortex-Subject</code> header, which the model cannot touch.</li></ol>
+</figure>
+
+<figure class="code" data-file="src/modules/tools/services/schema-validator.service.ts" data-start="14">
+<script type="text/x-code">
+@Injectable()
+export class SchemaValidatorService {
+  private readonly ajv = new Ajv2020({
+    allErrors: true,
+    // Unknown keywords are errors: catches typos like "requried" at save time.
+    strictSchema: true,
+    strictNumbers: true,
+    // Don't demand `type` next to every applicator keyword: too noisy for hand-written schemas.
+    strictTypes: false,
+    strictTuples: false,
+    strictRequired: false,
+  });
+
+  private readonly compiled = new Map<string, { version: string; schema: object; fn: ValidateFunction }>();
+
+  constructor() {
+    addFormats(this.ajv);
+  }
+
+  /** Problems with a schema definition; [] when it's usable. Never caches. */
+  checkSchema(schema: unknown): string[] {
+    if (typeof schema !== 'object' || schema === null || Array.isArray(schema)) {
+      return ['must be a JSON object'];
+    }
+    const json = JSON.stringify(schema);
+    if (Buffer.byteLength(json) > MAX_SCHEMA_BYTES) return [`must be at most ${MAX_SCHEMA_BYTES} bytes`];
+    // $id registers schemas globally in Ajv; two tools sharing an $id would collide.
+    if (json.includes('"$id"')) return ['"$id" is not supported'];
+    try {
+      this.ajv.compile(schema as AnySchema);
+      return [];
+    } catch (e) {
+      return [e instanceof Error ? e.message : String(e)];
+    } finally {
+      this.ajv.removeSchema(schema as AnySchema);
+    }
+  }
+</script>
+<ol class="notes">
+  <li data-line="16">Ajv, the standard JSON Schema validator, for draft 2020-12.</li>
+  <li data-line="17"><code>allErrors</code>: report every problem with a value, not just the first.</li>
+  <li data-line="19"><b>Unknown keywords are errors.</b> Without this, <code>"requried": ["threadId"]</code> is silently ignored and the schema validates nothing. With it, saving fails with <code>strict mode: unknown keyword: "requried"</code>.</li>
+  <li data-line="22">Some strict checks are switched off: they’d reject reasonable hand-written schemas (e.g. <code>minimum</code> without a <code>type</code> next to it).</li>
+  <li data-line="27">The compile cache for call time (next section).</li>
+  <li data-line="39">Schemas are capped at 64 KB. Tool schemas are sent to the model on every run; a huge one would bloat every prompt.</li>
+  <li data-line="41"><code>$id</code> registers a schema globally inside Ajv. Two tools using the same <code>$id</code> would collide, so it’s refused.</li>
+  <li data-line="43">Compiling is the real test: a broken schema throws here, and the message becomes the problem.</li>
+  <li data-line="48">Always removed again: a save-time check must not leave schemas registered in the shared Ajv instance.</li>
+</ol>
+</figure>
+
+<div class="table-wrap"><table>
+  <tr><th>Rule</th><th>Failure it prevents</th></tr>
+  <tr><td>Provider owner is an existing client, in the key’s namespace</td><td>A provider no one (or the wrong client) can use</td></tr>
+  <tr><td><code>baseUrl</code>: http(s), no credentials, no query/hash, no trailing <code>/</code></td><td>Credentials in the DB; odd protocols; broken URL joins</td></tr>
+  <tr><td>Secret reference resolvable, ≥ 32 bytes</td><td>Secret in the DB; a provider that fails every call; weak keys</td></tr>
+  <tr><td>Provider owner and a tool’s provider can’t change</td><td>Handing tools (and users’ data) to another client in one edit</td></tr>
+  <tr><td>Tool key starts with <code>&lt;provider&gt;.</code>; path URL-safe</td><td>Lying names; URL injection</td></tr>
+  <tr><td>Schemas strict 2020-12, no <code>$id</code>, ≤ 64 KB; args are an object</td><td>Typos that validate nothing; registry collisions; LLM API errors mid-run</td></tr>
+  <tr><td>No identity-like argument names</td><td>A model (or injection) choosing whose data to read</td></tr>
+</table></div>
+
+<h3>The registration, step by step</h3>
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Registering MailMole and one tool",
+  "subtitle": "Admin routes, as the seed script did it in Phase 1 (body fields as they are today)",
+  "intro": "One provider, then one tool. The tool's first attempt has three mistakes, to show that **all** problems come back in one 422. Press **Next**.",
+  "lanes": [
+    {"id": "adm", "label": "Admin", "sub": "seed script / curl"},
+    {"id": "nest", "label": "Nest pipeline", "sub": "guard · zod pipe"},
+    {"id": "reg", "label": "RegistryService", "sub": "the rules"},
+    {"id": "db", "label": "Postgres", "sub": "Vortex"}
+  ],
+  "steps": [
+    {"divider": "the provider"},
+    {"from": "adm", "to": "nest", "label": "PUT /v1/admin/providers/mailmole", "title": "Register the provider", "note": "Phase 1 sent `clientKey` and `secretEnvVar: \"TOOLS_SECRET_MAILMOLE\"`. Today the admin body names the `owner` and a `secretRef`.", "payload": {"owner": "mailmole", "kind": "http", "baseUrl": "http://localhost:3123/api/internal/agent-tools", "secretRef": "db:tool-signing", "timeoutMs": 5000}},
+    {"from": "nest", "to": "nest", "label": "AdminAuthGuard · ZodValidationPipe", "title": "Who, then shape", "note": "Guard first: `sha256(key)` must equal `ADMIN_KEY_HASH` (else 401). Then zod: the key matches the provider pattern, the body has exactly the allowed fields, defaults filled in (else 400 `VALIDATION_FAILED`)."},
+    {"from": "nest", "to": "reg", "label": "upsertProvider(ADMIN, …)", "title": "Into the service"},
+    {"from": "reg", "to": "db", "label": "find client, find provider", "title": "Owner and existing row", "note": "Owner = the part of the key before the first `-`: `mailmole`. If the provider already exists with another owner → 409 `OWNER_IMMUTABLE`."},
+    {"from": "reg", "to": "reg", "label": "prepareProvider", "title": "Collect problems", "note": "`kind` has an adapter (`http`), `baseUrl` normalized, `secretRef` resolvable and long enough. Here: none.", "where": "registry.service.ts:58"},
+    {"from": "reg", "to": "db", "label": "insert … onConflictDoUpdate", "title": "Upsert", "note": "Running the seed script twice updates the same row instead of failing on the unique key. `updated_at` moves.", "where": "tools.repository.ts:61"},
+    {"from": "nest", "to": "adm", "label": "200 ProviderView", "kind": "return", "tone": "good", "title": "Registered", "payload": {"key": "mailmole", "owner": "mailmole", "kind": "http", "baseUrl": "http://localhost:3123/api/internal/agent-tools", "secretRef": "db:tool-signing", "secretAvailable": true, "timeoutMs": 5000, "enabled": true}},
+    {"divider": "a tool, first attempt"},
+    {"from": "adm", "to": "nest", "label": "PUT /v1/admin/tools/mailmole.threads.get", "title": "A tool with three mistakes", "payload": {"provider": "mailmole", "path": "threads.get", "description": "Get one email thread of the user with its latest messages.", "argsSchema": {"type": "object", "properties": {"threadId": {"type": "integer"}, "userId": {"type": "integer"}}, "requried": ["threadId"]}, "resultSchema": {"type": "object"}}},
+    {"from": "reg", "to": "reg", "label": "prepareTool: 3 problems", "title": "Every rule runs", "note": "Missing leading `/`; the typo `requried` (Ajv strict mode); an argument named like a user identity.", "where": "registry.service.ts:72"},
+    {"from": "nest", "to": "adm", "label": "422 DEFINITION_INVALID", "kind": "return", "tone": "bad", "title": "All problems at once", "note": "Nothing was written.", "payload": {"statusCode": 422, "error": "DEFINITION_INVALID", "message": ["path: must start with \"/\" and contain only URL-safe characters", "argsSchema: strict mode: unknown keyword: \"requried\"", "argsSchema: property \"userId\" looks like a user identity; tools get the user from X-Vortex-Subject"]}},
+    {"divider": "fixed"},
+    {"from": "adm", "to": "nest", "label": "PUT again, fixed", "title": "Second attempt", "payload": {"provider": "mailmole", "path": "/threads.get", "description": "Get one email thread of the user with its latest messages.", "argsSchema": {"type": "object", "properties": {"threadId": {"type": "integer", "minimum": 1}, "maxMessages": {"type": "integer", "minimum": 1, "maximum": 10}}, "required": ["threadId"], "additionalProperties": false}, "resultSchema": {"type": "object", "required": ["threadId", "subject", "participants", "messages"]}}},
+    {"from": "reg", "to": "db", "label": "upsertTool", "title": "Saved", "where": "tools.repository.ts:71"},
+    {"from": "nest", "to": "adm", "label": "200 ToolView", "kind": "return", "tone": "good", "title": "Registered", "note": "Today MailMole doesn't need the admin for this: it applies `vortex.manifest.json` with its own `manage` key (`PUT /v1/registry/apply`), through the same `prepareProvider` / `prepareTool`, in one transaction.", "payload": {"key": "mailmole.threads.get", "provider": "mailmole", "owner": "mailmole", "path": "/threads.get", "scope": "user", "maxResultChars": 12000, "enabled": true}}
+  ]
+}
+</script>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 4</span>Call time: what the tool executor does</h2>
+<p><code>ToolExecutorService.call(toolKey, args, ctx)</code> is the <b>only</b> code path that calls a tool. The context (<code>clientId</code>, <code>clientKey</code>, <code>subject</code>, optional <code>runId</code> and <code>deadline</code>) is built by Vortex from the authenticated caller, never by the model. Phase 2 (prefetched inputs) and Phase 3 (model tool calls) both use it, so every protection below applies everywhere.</p>
+
+<pre class="plain">call('mailmole.threads.get', {threadId:1147}, {clientKey:'mailmole', subject:'user:1'})
+ ① load tool + provider (one relational query)   → TOOL_NOT_FOUND / TOOL_DISABLED / PROVIDER_DISABLED
+ ② AccessPolicy: provider owner == caller ?       → TOOL_FORBIDDEN, no HTTP call
+ ③ args vs argsSchema (Ajv, cached)               → ARGS_INVALID, no HTTP call
+ ④ adapter: secret from secret_ref                → SECRET_MISSING
+ ⑤ attempt loop, at most 2 attempts
+     sign → POST with timeout, redirect: 'error'
+     5xx / timeout / network → wait 200 ms, retry with the SAME callId
+     4xx → stop, pass the provider's code through
+ ⑥ read ≤ 1 MB                                    → RESPONSE_TOO_LARGE
+ ⑦ result vs resultSchema                         → RESULT_INVALID
+ ⑧ { ok:true, result, ms, bytes, attempts }  or  { ok:false, code, origin, … }</pre>
+
+<figure class="code" data-file="src/modules/tools/services/tool-executor.service.ts" data-start="46">
+<script type="text/x-code">
+  private async run(toolKey: string, args: unknown, ctx: ToolCallContext, started: number): Promise<ToolCallResult> {
+    const fail = (code: VortexToolErrorCode, message: string, attempts = 0): ToolCallFailure => ({
+      ok: false,
+      code,
+      origin: 'vortex',
+      message,
+      ms: Date.now() - started,
+      attempts,
+    });
+
+    const tool = await this.repo.findTool(toolKey);
+    if (!tool) return fail('TOOL_NOT_FOUND', `No tool "${toolKey}"`);
+    if (!tool.enabled) return fail('TOOL_DISABLED', `Tool "${toolKey}" is disabled`);
+    if (!tool.provider.enabled) return fail('PROVIDER_DISABLED', `Provider "${tool.provider.key}" is disabled`);
+    if (!this.access.canUseTool(ctx.clientId, tool)) return fail('TOOL_FORBIDDEN', `Client "${ctx.clientKey}" may not use "${toolKey}"`);
+    const adapter = this.adapters.get(tool.provider.kind);
+    if (!adapter) return fail('KIND_UNSUPPORTED', `No adapter for provider kind "${tool.provider.kind}"`);
+
+    const version = tool.updatedAt.toISOString();
+    const argsCheck = this.validator.validate(`args:${tool.id}`, version, tool.argsSchema as object, args);
+    if (!argsCheck.ok) return fail('ARGS_INVALID', argsCheck.errors.join('; '));
+
+    const callId = randomUUID();
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const remaining = ctx.deadline === undefined ? Infinity : ctx.deadline - Date.now();
+      if (remaining <= 0) return fail('TIMEOUT', 'Run deadline exceeded', attempt - 1);
+
+      const outcome = await adapter.invoke({ tool, args, ctx, callId, timeoutMs: Math.min(tool.provider.timeoutMs, remaining) });
+
+      if (outcome.kind === 'success') {
+        const resultCheck = this.validator.validate(`result:${tool.id}`, version, tool.resultSchema as object, outcome.result);
+        if (!resultCheck.ok) return fail('RESULT_INVALID', resultCheck.errors.join('; '), attempt);
+        return { ok: true, result: outcome.result, ms: Date.now() - started, bytes: outcome.bytes, attempts: attempt };
+      }
+      if (outcome.kind === 'final') {
+        return { ok: false, code: outcome.code, origin: outcome.origin, message: outcome.message, status: outcome.status, ms: Date.now() - started, attempts: attempt };
+      }
+      if (attempt === MAX_ATTEMPTS) return { ...fail(outcome.code, outcome.message, attempt), status: outcome.status };
+      await sleep(RETRY_DELAY_MS);
+    }
+    return fail('NETWORK', 'No attempt made', MAX_ATTEMPTS); // unreachable
+  }
+</script>
+<ol class="notes">
+  <li data-line="47">Every Vortex-side failure is a <b>value</b> with <code>origin: 'vortex'</code>, never an exception. Tool failures are normal events: Phase 2 turns them into “required input failed”, Phase 3 into a message the model can react to.</li>
+  <li data-line="56">Tool + provider + owner in one query through Drizzle’s relational API (<code>with: { provider: { with: { owner: true } } }</code>).</li>
+  <li data-line="59">The provider kill switch: one flag stops every tool it hosts.</li>
+  <li data-line="60"><b>② runs before anything touches the network.</b> Even if a later bug mapped an ExProf agent to a MailMole tool, this would still refuse. Defence in depth: allowed at save time (Phase 2) <em>and</em> at call time.</li>
+  <li data-line="62">Since Phase 1.5: one adapter per provider kind. Only <code>http</code> exists. Adapters change <b>how</b> a tool is invoked, never the checks around it.</li>
+  <li data-line="64">The compiled-schema cache key includes the tool row’s <code>updatedAt</code>. Change a tool’s schema and the next call recompiles; no restart, no stale validator.</li>
+  <li data-line="66"><b>③ runs before the network too.</b> A bad argument costs nothing and never reaches MailMole. The real test showed <code>attempts: 0</code> for this case.</li>
+  <li data-line="68">One call id for both attempts, so a provider could detect a duplicate.</li>
+  <li data-line="70">A run has an absolute deadline. Each attempt gets <code>min(provider timeout, time left)</code>, so a tool call can’t outlive its run.</li>
+  <li data-line="76">⑦: the result must match <code>resultSchema</code>, or it’s <code>RESULT_INVALID</code>. Junk never reaches the model.</li>
+  <li data-line="80">A <code>final</code> outcome (any 4xx, <code>BAD_RESPONSE</code>, <code>RESPONSE_TOO_LARGE</code>) returns at once. <code>NOT_FOUND</code> or <code>RESTRICTED</code> is a real answer; retrying won’t change it.</li>
+  <li data-line="83">Second transient failure: give up with that code (<code>UPSTREAM_ERROR</code>, <code>TIMEOUT</code>, <code>NETWORK</code>).</li>
+  <li data-line="84">One retry after 200 ms. Safe only because v1 tools are <b>read-only</b>: a write tool retried after a timeout might run twice.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/tools/services/access-policy.service.ts" data-start="10">
+<script type="text/x-code">
+@Injectable()
+export class AccessPolicy {
+  canUseTool(clientId: number, tool: ToolWithProvider): boolean {
+    return this.canUseOwnedBy(clientId, tool.provider.ownerClientId);
+  }
+
+  /** Same decision from the owner id alone (agent save validation, manifests). */
+  canUseOwnedBy(clientId: number, ownerClientId: number): boolean {
+    return ownerClientId === clientId;
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="12">THE who-may-use-what decision, in one place (Phase 1.5). In Phase 1 the executor compared <code>provider.clientKey === ctx.clientKey</code> inline.</li>
+  <li data-line="18">Today: owner only. Sharing a tool across apps will be added here, and only together with subject links, so a user id from one app is never sent to another app’s user-scoped tool.</li>
+</ol>
+</figure>
+
+<h3>The HTTP adapter: sign, send, read carefully</h3>
+<figure class="code" data-file="src/modules/tools/adapters/http-tool.adapter.ts" data-start="14">
+<script type="text/x-code">
+  async invoke({ tool, args, ctx, callId, timeoutMs }: AdapterCall): Promise<AdapterAttempt> {
+    const secret = await this.secrets.resolve(tool.provider.secretRef, tool.provider.ownerClientId);
+    if (!secret) {
+      return { kind: 'final', code: 'SECRET_MISSING', origin: 'vortex', message: `Secret ${tool.provider.secretRef ?? '(none)'} is not available` };
+    }
+
+    // fetch sends the string as UTF-8, so `body` is byte-identical to what the signature hashes.
+    const bodyText = JSON.stringify(args);
+    const body = Buffer.from(bodyText, 'utf8');
+    const timestamp = Math.floor(Date.now() / 1000);
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      [VORTEX_HEADERS.client]: ctx.clientKey,
+      [VORTEX_HEADERS.subject]: ctx.subject,
+      [VORTEX_HEADERS.tool]: tool.key,
+      [VORTEX_HEADERS.callId]: callId,
+      [VORTEX_HEADERS.timestamp]: String(timestamp),
+      [VORTEX_HEADERS.signature]: signToolRequest({
+        secret,
+        timestamp,
+        callId,
+        client: ctx.clientKey,
+        subject: ctx.subject,
+        toolKey: tool.key,
+        body,
+      }),
+    };
+    if (ctx.runId !== undefined) headers[VORTEX_HEADERS.runId] = String(ctx.runId);
+
+    let res: Response;
+    try {
+      res = await fetch(`${tool.provider.baseUrl.replace(/\/+$/, '')}${tool.path}`, {
+        method: 'POST',
+        headers,
+        body: bodyText,
+        // A redirect would resend the signed request somewhere else.
+        redirect: 'error',
+        signal: ctx.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), ctx.signal]) : AbortSignal.timeout(timeoutMs),
+      });
+    } catch (e) {
+      const err = e as { name?: string; message?: string };
+      if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+        return { kind: 'retryable', code: 'TIMEOUT', message: `No response within ${timeoutMs} ms` };
+      }
+      return { kind: 'retryable', code: 'NETWORK', message: err.message ?? 'Network error' };
+    }
+</script>
+<ol class="notes">
+  <li data-line="15">The secret is resolved per call from <code>secret_ref</code> (<code>db:</code> → decrypted from Vortex’s database; <code>env:</code> → process env). Phase 1 read <code>process.env[secret_env_var]</code>, once at startup, so rotating meant a restart; a <code>db:</code> secret takes effect on the next call.</li>
+  <li data-line="21">The body is serialized <b>once</b>. The same string is hashed for the signature (line 22) and sent (line 49). If they were serialized separately, any difference would break the signature.</li>
+  <li data-line="23">A fresh timestamp per attempt, so a retry is signed anew.</li>
+  <li data-line="28">The user travels in a header that is part of the signature, never in the args.</li>
+  <li data-line="32">The signature (next part). The secret itself is never sent.</li>
+  <li data-line="42"><code>X-Vortex-Run-Id</code> only when the call belongs to a run. Admin test calls have none.</li>
+  <li data-line="51"><b>No redirects.</b> Following one would resend a signed request, including the user, to a URL Vortex never approved.</li>
+  <li data-line="52">Timeout per attempt, combined with the caller’s abort signal (since S1/S3: a cancelled run stops its tool calls).</li>
+  <li data-line="56">Timeouts and network errors are <code>retryable</code>; the executor decides whether to retry.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/tools/adapters/http-tool.adapter.ts" data-start="77">
+<script type="text/x-code">
+    if (res.status >= 500) {
+      return { kind: 'retryable', code: 'UPSTREAM_ERROR', message: `Provider returned HTTP ${res.status}`, status: res.status };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return { kind: 'final', code: 'BAD_RESPONSE', origin: 'vortex', message: 'Response is not JSON', status: res.status };
+    }
+
+    if (res.status >= 400) {
+      const error = (parsed as { error?: { code?: unknown; message?: unknown } } | null)?.error;
+      return {
+        kind: 'final',
+        code: typeof error?.code === 'string' ? error.code : `HTTP_${res.status}`,
+        origin: 'provider',
+        message: typeof error?.message === 'string' ? error.message : `Provider returned HTTP ${res.status}`,
+        status: res.status,
+      };
+    }
+
+    if (res.status < 200 || res.status >= 300 || typeof parsed !== 'object' || parsed === null || !('result' in parsed)) {
+      return { kind: 'final', code: 'BAD_RESPONSE', origin: 'vortex', message: 'Expected { "result": ... }', status: res.status };
+    }
+    return { kind: 'success', result: (parsed as { result: unknown }).result, bytes };
+  }
+</script>
+<ol class="notes">
+  <li data-line="77">5xx: the provider broke; probably temporary. Retryable.</li>
+  <li data-line="85">A non-JSON body is <code>BAD_RESPONSE</code>, final.</li>
+  <li data-line="88">4xx: the provider said no, on purpose. Final.</li>
+  <li data-line="92">The provider’s own code (<code>NOT_FOUND</code>, <code>RESTRICTED</code>) passes through…</li>
+  <li data-line="93">…marked <code>origin: 'provider'</code>, so you can tell who said no: <code>TOOL_FORBIDDEN</code> came from Vortex, <code>RESTRICTED</code> from MailMole.</li>
+  <li data-line="99">A 2xx must be <code>{ "result": … }</code>, the contract shape. MailMole’s usual <code>{ success, data }</code> would fail here; that’s why MailMole’s tool routes skip its envelope (Part 6).</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/tools/adapters/http-tool.adapter.ts" data-start="108">
+<script type="text/x-code">
+/** Reads the body as UTF-8, aborting as soon as it exceeds `limit` bytes. */
+async function readLimited(res: Response, limit: number): Promise<{ text: string; bytes: number }> {
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > limit) {
+    await res.body?.cancel();
+    throw new TooLargeError();
+  }
+  if (!res.body) return { text: '', bytes: 0 };
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > limit) {
+      await reader.cancel();
+      throw new TooLargeError();
+    }
+    chunks.push(value);
+  }
+  return { text: Buffer.concat(chunks).toString('utf8'), bytes };
+}
+</script>
+<ol class="notes">
+  <li data-line="110">If the provider announces a body over 1 MB, refuse without reading it.</li>
+  <li data-line="116">Otherwise read the stream chunk by chunk…</li>
+  <li data-line="123">…and stop <b>as soon as</b> the limit is crossed. Reading everything first and checking afterwards would let a misbehaving provider exhaust Vortex’s memory.</li>
+  <li data-line="129"><code>bytes</code> is returned for the logs and run steps: the size of the result, never the result.</li>
+</ol>
+</figure>
+
+<div class="callout"><span class="t">Correction found while planning: truncation is not the executor’s job</span>The first plan had the executor cut results to <code>max_result_chars</code>. But a cut JSON string is no longer valid JSON, and prefetched inputs must keep their structure. So the executor returns the full validated result, and the prompt builder (Phase 2) shortens it when it renders it for the model.</div>
+
+<div class="table-wrap"><table>
+  <tr><th>Origin</th><th>Codes</th></tr>
+  <tr><td><code>vortex</code></td><td><code>TOOL_NOT_FOUND</code>, <code>TOOL_DISABLED</code>, <code>PROVIDER_DISABLED</code>, <code>TOOL_FORBIDDEN</code>, <code>KIND_UNSUPPORTED</code> (1.5), <code>ARGS_INVALID</code>, <code>SECRET_MISSING</code>, <code>TIMEOUT</code>, <code>NETWORK</code>, <code>UPSTREAM_ERROR</code>, <code>RESPONSE_TOO_LARGE</code>, <code>BAD_RESPONSE</code>, <code>RESULT_INVALID</code></td></tr>
+  <tr><td><code>provider</code> (MailMole)</td><td><code>SIGNATURE_MISSING</code>, <code>SIGNATURE_INVALID</code>, <code>TIMESTAMP_INVALID</code>, <code>CLIENT_MISMATCH</code>, <code>TOOL_MISMATCH</code>, <code>SUBJECT_INVALID</code>, <code>TOOLS_NOT_CONFIGURED</code>, <code>ARGS_INVALID</code>, <code>NOT_FOUND</code>, <code>RESTRICTED</code></td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 5</span>The signature: how MailMole knows the call is real</h2>
+<p><b>The problem.</b> MailMole’s tool endpoint is a URL. Anyone who can reach it could send <code>{"threadId": 1147}</code> with <code>X-Vortex-Subject: user:1</code> and read the mail. MailMole needs proof that <b>Vortex</b> sent the request and that <b>nothing changed in transit</b>.</p>
+<p><b>The mechanism: an HMAC.</b> Both sides hold the same secret. Vortex computes <code>HMAC-SHA256(secret, message)</code> and sends the result with the request. MailMole computes the same thing from what it received. If they match, the sender knew the secret and the message is unchanged. The secret itself never travels.</p>
+
+<figure class="code" data-file="src/modules/tools/tool-signature.ts" data-start="12">
+<script type="text/x-code">
+export function canonicalString(input: Omit<SignatureInput, 'secret'>): string {
+  const bodyHash = createHash('sha256').update(input.body).digest('hex');
+  return [SIGNATURE_VERSION, String(input.timestamp), input.callId, input.client, input.subject, input.toolKey, bodyHash].join(
+    '\n',
+  );
+}
+
+/** Value for the X-Vortex-Signature header: `v1=<hex>`. */
+export function signToolRequest(input: SignatureInput): string {
+  const { secret, ...rest } = input;
+  const mac = createHmac('sha256', secret).update(canonicalString(rest), 'utf8').digest('hex');
+  return `${SIGNATURE_VERSION}=${mac}`;
+}
+</script>
+<ol class="notes">
+  <li data-line="13">Hash the <b>exact body bytes</b>, not the parsed JSON. <code>{"a":1}</code> and <code>{ "a": 1 }</code> mean the same thing but hash differently.</li>
+  <li data-line="14">The canonical string: seven lines joined with <code>\n</code>, in a fixed order both sides agree on. <code>SIGNATURE_VERSION</code> is <code>'v1'</code>.</li>
+  <li data-line="21">The secret is pulled out so it can never end up inside the canonical string.</li>
+  <li data-line="22">HMAC-SHA256, hex encoded.</li>
+  <li data-line="23">The header value is <code>v1=&lt;64 hex&gt;</code>. The prefix lets the scheme change later without ambiguity.</li>
+</ol>
+</figure>
+
+<pre class="plain">v1
+1763600000                              ← timestamp
+00000000-0000-4000-8000-000000000001    ← call id
+mailmole                                ← client
+user:42                                 ← subject
+mailmole.threads.get                    ← tool key
+6b206ee6…a99ea                          ← sha256 of the exact body bytes</pre>
+
+<div class="table-wrap"><table>
+  <tr><th>Signed field</th><th>Without it, someone who captured one valid request could…</th></tr>
+  <tr><td>body hash</td><td>change <code>threadId: 1147</code> to <code>1148</code> and read another thread</td></tr>
+  <tr><td>subject</td><td>change <code>user:1</code> to <code>user:2</code> and read another user’s mail</td></tr>
+  <tr><td>tool key</td><td>replay a <code>threads.search</code> signature against <code>threads.get</code></td></tr>
+  <tr><td>client</td><td>present a call as coming from a different client</td></tr>
+  <tr><td>timestamp</td><td>replay the same request tomorrow (MailMole accepts ±300 s only)</td></tr>
+  <tr><td><code>v1</code> prefix</td><td>— it lets the scheme change later without ambiguity</td></tr>
+</table></div>
+<p><b>Why the tool key and not the URL path?</b> Proxies such as nginx may rewrite paths. The tool key is stable and means the same thing to both sides. This was a correction to the first plan, which signed the path.</p>
+
+<div class="card" id="hmac-lab">
+  <h3 style="margin-top:0">Try it: sign and verify in your browser</h3>
+  <p class="small muted">The same algorithm, with Web Crypto. It starts with the <b>published test vector</b> from <code>docs/tool-contract.md</code> (a test secret, not a real one). The fields are what MailMole <em>received</em>; the signature header is what Vortex sent. Change a field, or press an attack, and watch MailMole’s checks.</p>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px 14px">
+    <label class="small"><b>MailMole’s secret</b><input id="hm-secret" class="search" spellcheck="false" style="font-family:var(--mono);margin-top:4px"></label>
+    <label class="small"><b>X-Vortex-Timestamp</b><input id="hm-ts" class="search" spellcheck="false" style="font-family:var(--mono);margin-top:4px"></label>
+    <label class="small"><b>X-Vortex-Call-Id</b><input id="hm-call" class="search" spellcheck="false" style="font-family:var(--mono);margin-top:4px"></label>
+    <label class="small"><b>X-Vortex-Client</b><input id="hm-client" class="search" spellcheck="false" style="font-family:var(--mono);margin-top:4px"></label>
+    <label class="small"><b>X-Vortex-Subject</b><input id="hm-subject" class="search" spellcheck="false" style="font-family:var(--mono);margin-top:4px"></label>
+    <label class="small"><b>X-Vortex-Tool</b><input id="hm-tool" class="search" spellcheck="false" style="font-family:var(--mono);margin-top:4px"></label>
+    <label class="small"><b>Route it arrived on</b><select id="hm-route" class="search" style="margin-top:4px"><option value="mailmole.threads.get">POST …/threads.get</option><option value="mailmole.threads.search">POST …/threads.search</option></select></label>
+    <label class="small"><b>MailMole’s clock</b><select id="hm-clock" class="search" style="margin-top:4px"><option value="vector">2 min after the vector was signed</option><option value="real">the real time now</option></select></label>
+  </div>
+  <label class="small" style="display:block;margin-top:10px"><b>Raw body bytes</b><input id="hm-body" class="search" spellcheck="false" style="font-family:var(--mono);margin-top:4px"></label>
+  <div style="display:flex;flex-wrap:wrap;gap:6px;margin:12px 0">
+    <button class="btn" type="button" data-hm="reset">Reset to the test vector</button>
+    <button class="btn" type="button" data-hm="thread">Attack: threadId 881 → 882</button>
+    <button class="btn" type="button" data-hm="user">Attack: user:42 → user:43</button>
+    <button class="btn" type="button" data-hm="toolhdr">Attack: change X-Vortex-Tool</button>
+    <button class="btn" type="button" data-hm="route">Attack: replay on /threads.search</button>
+    <button class="btn" type="button" data-hm="pretty">Same JSON, pretty-printed</button>
+    <button class="btn" type="button" data-hm="secret">Wrong secret</button>
+    <button class="btn primary" type="button" data-hm="resign">Re-sign as Vortex (needs the secret)</button>
+  </div>
+  <div id="hm-out"></div>
+</div>
+<script>
+(function () {
+  const VECTOR = {
+    secret: 'vortex-test-vector-secret-0123456789abcdef', ts: '1763600000', call: '00000000-0000-4000-8000-000000000001',
+    client: 'mailmole', subject: 'user:42', tool: 'mailmole.threads.get', route: 'mailmole.threads.get', clock: 'vector',
+    body: '{"threadId":881,"maxMessages":5}', sig: 'v1=a802c02898900fef1a614f4527e577d70f87413ea57517693288362b9f46885c',
+  };
+  const $ = (id) => document.getElementById(id);
+  const out = $('hm-out');
+  const e = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const subtle = window.crypto && window.crypto.subtle;
+  if (!subtle) { out.innerHTML = '<div class="callout warn"><span class="t">Web Crypto unavailable</span>This browser context has no <code>crypto.subtle</code> (it needs https, localhost or file://). The algorithm is in the code above.</div>'; return; }
+  const enc = new TextEncoder();
+  const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const sha256 = async (s) => hex(await subtle.digest('SHA-256', enc.encode(s)));
+  const hmac = async (secret, msg) => {
+    const key = await subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return hex(await subtle.sign('HMAC', key, enc.encode(msg)));
+  };
+  let sentSig = VECTOR.sig;
+  const fields = { secret: 'hm-secret', ts: 'hm-ts', call: 'hm-call', client: 'hm-client', subject: 'hm-subject', tool: 'hm-tool', route: 'hm-route', clock: 'hm-clock', body: 'hm-body' };
+  const get = () => Object.fromEntries(Object.entries(fields).map(([k, id]) => [k, $(id).value]));
+  const set = (v) => Object.entries(v).forEach(([k, val]) => { if (fields[k]) $(fields[k]).value = val; });
+  async function compute(v) {
+    const bodyHash = await sha256(v.body);
+    const canonical = ['v1', v.ts, v.call, v.client, v.subject, v.tool, bodyHash].join('\n');
+    return { bodyHash, canonical, expected: 'v1=' + (await hmac(v.secret, canonical)) };
+  }
+  async function run() {
+    const v = get();
+    const { bodyHash, canonical, expected } = await compute(v);
+    const now = v.clock === 'vector' ? Number(VECTOR.ts) + 120 : Math.floor(Date.now() / 1000);
+    const checks = [];
+    const sigOk = expected === sentSig;
+    checks.push([sigOk, 'Signature: HMAC over what arrived equals the header', 'SIGNATURE_INVALID']);
+    const ts = Number(v.ts);
+    const age = Number.isInteger(ts) ? Math.abs(now - ts) : NaN;
+    checks.push([Number.isInteger(ts) && age <= 300, `Timestamp: |now − ts| = ${Number.isNaN(age) ? '?' : age} s (max 300)`, 'TIMESTAMP_INVALID']);
+    checks.push([v.client === 'mailmole', `Client: "${v.client}" is mailmole`, 'CLIENT_MISMATCH']);
+    checks.push([v.tool === v.route, `Tool: header "${v.tool}" matches this route's @VortexTool "${v.route}"`, 'TOOL_MISMATCH']);
+    let verdict = null;
+    const rows = checks.map(([ok, label, code]) => {
+      if (verdict) return `<li class="muted">${e(label)}: not checked</li>`;
+      if (!ok) verdict = code;
+      return `<li>${ok ? '✓' : '✗'} ${e(label)}${ok ? '' : ` → <b>401 ${code}</b>`}</li>`;
+    }).join('');
+    out.innerHTML =
+      `<p class="small"><b>sha256(body)</b> <code>${bodyHash}</code></p>` +
+      `<p class="small" style="margin-bottom:4px"><b>Canonical string MailMole rebuilds</b></p><pre class="plain">${e(canonical)}</pre>` +
+      `<p class="small"><b>MailMole computes</b> <code style="word-break:break-all">${expected}</code><br><b>Header says</b> <code style="word-break:break-all">${e(sentSig)}</code></p>` +
+      `<ol class="small" style="list-style:none;padding-left:0">${rows}</ol>` +
+      (verdict
+        ? `<div class="callout bad"><span class="t">Rejected: ${verdict}</span>${verdict === 'SIGNATURE_INVALID' ? 'Checked first, so a caller without the secret learns nothing from the later checks.' : verdict === 'TIMESTAMP_INVALID' ? 'The signature is genuine, but too old (or from the future). This is what stops a replay tomorrow. The test vector was signed on 2025-11-20.' : verdict === 'TOOL_MISMATCH' ? 'A genuine signature for one tool, replayed on another tool’s route.' : 'A genuine signature, but for a different client.'}</div>`
+        : '<div class="callout good"><span class="t">Accepted</span>The guard now resolves the subject to a user and the handler runs, scoped to that user.</div>');
+  }
+  async function resign() { const v = get(); sentSig = (await compute(v)).expected; run(); }
+  const attacks = {
+    reset: () => { sentSig = VECTOR.sig; set(VECTOR); },
+    thread: () => set({ body: get().body.replace('881', '882') }),
+    user: () => set({ subject: 'user:43' }),
+    toolhdr: () => set({ tool: 'mailmole.threads.search' }),
+    route: () => set({ route: 'mailmole.threads.search' }),
+    pretty: () => { try { set({ body: JSON.stringify(JSON.parse(get().body), null, 1).replace(/\n/g, ' ') }); } catch { /* leave as is */ } },
+    secret: () => set({ secret: 'some-other-secret-0123456789abcdef-xyz' }),
+  };
+  document.querySelectorAll('#hmac-lab [data-hm]').forEach((b) => b.addEventListener('click', () => {
+    const a = b.dataset.hm;
+    if (a === 'resign') return resign();
+    attacks[a](); run();
+  }));
+  Object.values(fields).forEach((id) => $(id).addEventListener('input', run));
+  attacks.reset(); run();
+})();
+</script>
+<p class="small muted">Try: <b>Attack: threadId</b>, then <b>Re-sign as Vortex</b>. With the secret anyone can sign anything; without it, nothing changes unnoticed. Then switch the clock to “the real time now”: the vector’s genuine signature is rejected as stale.</p>
+
+<p><b>The test vector</b> (fixed inputs → a known signature) runs in <b>both</b> codebases’ tests. If either side changes the algorithm, both suites fail before the two services stop understanding each other.</p>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 6</span>MailMole’s side: the request arriving</h2>
+<pre class="plain">POST /api/internal/agent-tools/threads.get
+  ├─ [Nest] VortexSignatureGuard
+  │     no secret / no @VortexTool / no rawBody ?        → 401 TOOLS_NOT_CONFIGURED   (fail closed)
+  │     verifyVortexSignature(rawBody, headers):
+  │        HMAC valid with the current OR previous secret ? → SIGNATURE_INVALID
+  │        |now − timestamp| ≤ 300 s ?                      → TIMESTAMP_INVALID
+  │        client == 'mailmole' ?                           → CLIENT_MISMATCH
+  │        tool == this route's @VortexTool key ?           → TOOL_MISMATCH
+  │     "user:1" → User row exists ?                        → SUBJECT_INVALID
+  │     req.vortexUserId = 1n
+  ├─ [Nest] global ValidationPipe (class-validator DTO)     threadId int ≥ 1, maxMessages 1–15
+  ├─ AgentToolsService.threadsGet(1n, args)
+  │     thread WHERE id = 1147 AND userId = 1               → missing or other user's → NOT_FOUND
+  │     eligibility.isThreadRestricted(1n, 1147n)            → RESTRICTED
+  │     latest N messages, oldest → newest, text ≤ 2000 chars, ids as numbers
+  ├─ @RawResponse → TransformInterceptor skips the { success, data } wrapper
+  └─ ToolContractFilter (on error) → { "error": { "code", "message" } }</pre>
+
+<figure class="code" data-title="mailmole-backend/src/modules/agent-tools/vortex-signature.ts (MailMole repo)" data-start="8">
+<script type="text/x-code">
+export function verifyVortexSignature(input: VerifyInput): VerifyResult {
+  const h = (name: string): string | undefined => {
+    const v = input.headers[name];
+    return typeof v === 'string' && v.length > 0 ? v : undefined;
+  };
+  const timestamp = h(VORTEX_HEADERS.timestamp);
+  const callId = h(VORTEX_HEADERS.callId);
+  const client = h(VORTEX_HEADERS.client);
+  const subject = h(VORTEX_HEADERS.subject);
+  const tool = h(VORTEX_HEADERS.tool);
+  const signature = h(VORTEX_HEADERS.signature);
+  if (!timestamp || !callId || !client || !subject || !tool || !signature) return { ok: false, code: 'SIGNATURE_MISSING' };
+
+  // Signature first, so unauthenticated callers learn nothing from the other checks.
+  const canonical = [
+    'v1',
+    timestamp,
+    callId,
+    client,
+    subject,
+    tool,
+    createHash('sha256').update(input.rawBody).digest('hex'),
+  ].join('\n');
+  const presented = Buffer.from(signature);
+  const valid = input.secrets.some((secret) => {
+    const expected = Buffer.from(`v1=${createHmac('sha256', secret).update(canonical, 'utf8').digest('hex')}`);
+    return presented.length === expected.length && timingSafeEqual(presented, expected);
+  });
+  if (!valid) return { ok: false, code: 'SIGNATURE_INVALID' };
+
+  const ts = Number(timestamp);
+  if (!Number.isInteger(ts) || Math.abs(input.nowSec - ts) > MAX_CLOCK_SKEW_SEC) return { ok: false, code: 'TIMESTAMP_INVALID' };
+  if (client !== input.expectedClient) return { ok: false, code: 'CLIENT_MISMATCH' };
+  // A signed call for one tool can't be replayed against another tool's route.
+  if (tool !== input.expectedTool) return { ok: false, code: 'TOOL_MISMATCH' };
+  return { ok: true, subject };
+}
+</script>
+<ol class="notes">
+  <li data-line="8">A pure function: headers, raw body, secrets and “now” in; a verdict out. Easy to test with the shared test vector.</li>
+  <li data-line="19">Any missing header: reject before computing anything.</li>
+  <li data-line="21"><b>Signature first.</b> An unauthenticated caller gets the same <code>SIGNATURE_INVALID</code> whatever else is wrong, and learns nothing from the other checks.</li>
+  <li data-line="22">The same canonical string Vortex built, rebuilt from what arrived.</li>
+  <li data-line="29">Hashes <code>rawBody</code>: the bytes as received, not <code>JSON.stringify(req.body)</code>.</li>
+  <li data-line="32"><b>Current or previous</b> secret. That is what makes rotation possible without downtime: MailMole accepts both, Vortex switches, then the old one is removed.</li>
+  <li data-line="34">Constant-time comparison (and a length check first, since <code>timingSafeEqual</code> throws on different lengths).</li>
+  <li data-line="39">±300 seconds. Replays are limited to that window. No call-id tracking yet: acceptable only because tools are read-only.</li>
+  <li data-line="42">The tool named in the signed header must be the one this route serves, so a signed <code>threads.search</code> call can’t be pointed at <code>threads.get</code>.</li>
+</ol>
+</figure>
+
+<figure class="code" data-title="mailmole-backend/src/modules/agent-tools/vortex-signature.guard.ts (MailMole repo)" data-start="21">
+<script type="text/x-code">
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const req = context.switchToHttp().getRequest<VortexRequest>();
+    const expectedTool = this.reflector.get<string | undefined>(VORTEX_TOOL_METADATA, context.getHandler());
+    const secrets = [this.config.get<string>('VORTEX_TOOL_SECRET'), this.config.get<string>('VORTEX_TOOL_SECRET_PREVIOUS')].filter(
+      (s): s is string => Boolean(s),
+    );
+    if (!expectedTool || secrets.length === 0 || !req.rawBody) {
+      // Misconfiguration (no secret / missing @VortexTool / rawBody off): fail closed.
+      this.logger.error(`agent tools not configured (tool=${expectedTool ?? '?'} secrets=${secrets.length} rawBody=${Boolean(req.rawBody)})`);
+      throw new UnauthorizedException({ code: 'TOOLS_NOT_CONFIGURED', message: 'Agent tools are not configured' });
+    }
+
+    const result = verifyVortexSignature({
+      secrets,
+      headers: req.headers,
+      rawBody: req.rawBody,
+      expectedTool,
+      expectedClient: VORTEX_CLIENT,
+      nowSec: Math.floor(Date.now() / 1000),
+    });
+    if (!result.ok) {
+      this.logger.warn(`rejected ${expectedTool}: ${result.code}`);
+      throw new UnauthorizedException({ code: result.code, message: 'Vortex signature check failed' });
+    }
+
+    const match = SUBJECT_PATTERN.exec(result.subject);
+    const user = match
+      ? await this.prisma.user.findUnique({ where: { id: BigInt(match[1]) }, select: { id: true } })
+      : null;
+    if (!user) throw new UnauthorizedException({ code: 'SUBJECT_INVALID', message: 'Unknown subject' });
+    req.vortexUserId = user.id;
+    return true;
+  }
+</script>
+<ol class="notes">
+  <li data-line="23">The expected tool comes from <code>@VortexTool('mailmole.threads.get')</code> on the route.</li>
+  <li data-line="24"><code>VORTEX_TOOL_SECRET</code> and, during rotation, <code>VORTEX_TOOL_SECRET_PREVIOUS</code>. The same value Vortex holds as <code>db:tool-signing</code> (Phase 1: Vortex’s <code>TOOLS_SECRET_MAILMOLE</code>).</li>
+  <li data-line="27"><b>Fail closed.</b> A missing secret, a missing decorator or <code>rawBody</code> switched off is a 401, never “let it through”.</li>
+  <li data-line="46"><code>user:1</code> must parse (<code>^user:([1-9][0-9]{0,18})$</code>)…</li>
+  <li data-line="48">…and the user must exist. Otherwise <code>SUBJECT_INVALID</code>.</li>
+  <li data-line="51">The handler gets the user id from here, from the signed header. Never from the args.</li>
+</ol>
+</figure>
+
+<figure class="code" data-title="mailmole-backend/src/modules/agent-tools/agent-tools.controller.ts (MailMole repo)" data-start="16">
+<script type="text/x-code">
+@Controller('internal/agent-tools')
+@UseGuards(VortexSignatureGuard)
+@UseFilters(ToolContractFilter)
+@RawResponse()
+export class AgentToolsController {
+  constructor(private readonly tools: AgentToolsService) {}
+
+  @Post('threads.get')
+  @HttpCode(200)
+  @VortexTool(TOOL_KEYS.threadsGet)
+  async threadsGet(@Req() req: VortexRequest, @Body() args: ThreadsGetArgs): Promise<{ result: ThreadsGetResult }> {
+    return { result: await this.tools.threadsGet(req.vortexUserId!, args) };
+  }
+
+  @Post('threads.search')
+  @HttpCode(200)
+  @VortexTool(TOOL_KEYS.threadsSearch)
+  async threadsSearch(@Req() req: VortexRequest, @Body() args: ThreadsSearchArgs): Promise<{ result: ThreadsSearchResult }> {
+    return { result: await this.tools.threadsSearch(req.vortexUserId!, args) };
+  }
+</script>
+<ol class="notes">
+  <li data-line="16">With MailMole’s global <code>api</code> prefix this is <code>/api/internal/agent-tools/…</code>. No user JWT guard here: Vortex’s signature is the authentication.</li>
+  <li data-line="18">A filter on the <b>controller</b> takes priority over the global one. These routes answer <code>{ error: { code, message } }</code> while the rest of MailMole keeps its own format.</li>
+  <li data-line="19">Skip MailMole’s <code>{ success, data }</code> envelope (next figure). Vortex expects <code>{ result }</code>.</li>
+  <li data-line="25">Which tool this route serves; the guard compares it with <code>X-Vortex-Tool</code>.</li>
+  <li data-line="27"><code>vortexUserId</code> was set by the guard. The DTO (<code>ThreadsGetArgs</code>) was validated by MailMole’s global pipe.</li>
+</ol>
+</figure>
+
+<figure class="code" data-title="mailmole-backend/src/common/interceptors/transform.interceptor.ts (MailMole repo)" data-start="45">
+<script type="text/x-code">
+    // @RawResponse() routes (Vortex agent tools) follow an external contract.
+    const isRaw = this.reflector?.getAllAndOverride<boolean | undefined>(RAW_RESPONSE_METADATA, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (isRaw) {
+      return next.handle() as Observable<Response<T>>;
+    }
+</script>
+<ol class="notes"><li data-line="50">The interceptor already skipped <code>@Render()</code> views; <code>@RawResponse()</code> is a second exit for machine contracts.</li></ol>
+</figure>
+
+<figure class="code" data-title="mailmole-backend/src/main.ts (MailMole repo)" data-start="11">
+<script type="text/x-code">
+  // rawBody: Vortex agent-tool calls are verified with an HMAC over the exact
+  // request bytes (see modules/agent-tools); req.rawBody keeps those exact bytes.
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true });
+</script>
+<ol class="notes"><li data-line="13"><code>rawBody: true</code> keeps the exact received bytes on <code>req.rawBody</code> next to the parsed <code>req.body</code>. Without it, the verifier would have to re-encode the parsed JSON, and any difference in spacing or key order would break valid signatures.</li></ol>
+</figure>
+
+<figure class="code" data-title="mailmole-backend/src/modules/agent-tools/agent-tools.service.ts (MailMole repo)" data-start="24">
+<script type="text/x-code">
+  async threadsGet(userId: bigint, args: ThreadsGetArgs): Promise<ThreadsGetResult> {
+    const threadId = BigInt(args.threadId);
+    const thread = await this.prisma.thread.findFirst({
+      // userId in the filter: another user's thread is indistinguishable from a missing one.
+      where: { id: threadId, userId },
+      select: {
+        id: true,
+        subject: true,
+        participantEmails: true,
+        messages: {
+          orderBy: { sentAt: 'desc' },
+          take: args.maxMessages ?? THREAD_GET_DEFAULT_MESSAGES,
+          select: { fromEmail: true, sentAt: true, bodyText: true, snippet: true },
+        },
+      },
+    });
+    if (!thread) throw new NotFoundException({ code: 'NOT_FOUND', message: 'Thread not found' });
+    // Whole thread, same rule as MailMole's own labeler: any restricted participant blocks it.
+    if (await this.eligibility.isThreadRestricted(userId, threadId)) {
+      throw new ForbiddenException({ code: 'RESTRICTED', message: 'This thread involves a restricted contact' });
+    }
+    return {
+      threadId: Number(thread.id),
+      subject: thread.subject,
+      participants: thread.participantEmails,
+      messages: [...thread.messages].reverse().map((m) => ({
+        from: m.fromEmail,
+        sentAt: m.sentAt?.toISOString() ?? null,
+        text: (m.bodyText ?? m.snippet ?? '').slice(0, MESSAGE_TEXT_MAX_CHARS),
+      })),
+    };
+  }
+</script>
+<ol class="notes">
+  <li data-line="24"><code>userId</code> comes from the signature guard, <code>args</code> from the model (via Vortex). Only one of them decides whose data this is.</li>
+  <li data-line="28"><b><code>userId</code> is part of the query.</b> Another user’s thread and a missing thread give the same <code>NOT_FOUND</code>, so a caller can’t even confirm that thread 1242 exists.</li>
+  <li data-line="35">Latest N messages (default 5).</li>
+  <li data-line="42">The restricted check covers the <b>whole thread</b>: one restricted participant blocks it. Same rule MailMole’s own labeler uses, now through the shared <code>AiEligibilityService</code>.</li>
+  <li data-line="49">Fetched newest-first, returned oldest-first, which is how a model reads a conversation.</li>
+  <li data-line="52">Each message is cut to 2000 characters: return only what an agent needs, with bounded size.</li>
+</ol>
+</figure>
+
+<figure class="code" data-title="mailmole-backend/nginx/default.conf (MailMole repo)" data-start="16" data-lang="text">
+<script type="text/x-code">
+    # Vortex agent-tool endpoints are server-to-server only (HMAC-signed by
+    # Vortex). Never expose them through the public front door.
+    location /api/internal/ {
+        return 404;
+    }
+</script>
+<ol class="notes"><li data-line="18">Defence in depth: the public front door (<code>mailmole.test:8081</code>) returns 404 for tool routes. Signatures already protect them; this keeps them unreachable from outside too.</li></ol>
+</figure>
+
+<div class="callout good"><span class="t">AiEligibilityService fixed a real leak</span>MailMole now has <b>one</b> restricted-contact gate for anything that may reach an AI provider. Routing <code>CategoryService.summarize</code> through it closed a leak the review had found: category summaries were sending restricted threads’ subjects and snippets to the LLM. The review’s second suspected path (chat search) turned out not to be a leak: its results go to your own screen, not to an LLM.</div>
+
+<h3>One signed call, end to end</h3>
+<div class="flow">
+<script type="application/json">
+{
+  "title": "threads.get for thread 1147, as user:1",
+  "subtitle": "The actual Phase 1 test call, through today's code",
+  "intro": "An admin test call: no agent and no run yet, so no `X-Vortex-Run-Id`. Test calls are disabled in production, because the admin key can pick **any** subject. Press **Next**.",
+  "lanes": [
+    {"id": "adm", "label": "Admin", "sub": "test-call"},
+    {"id": "vx", "label": "Vortex", "sub": "executor + adapter"},
+    {"id": "vdb", "label": "Vortex DB", "sub": "tools, secrets"},
+    {"id": "guard", "label": "MailMole guard", "sub": "VortexSignatureGuard"},
+    {"id": "mm", "label": "MailMole tools", "sub": "service + its DB"}
+  ],
+  "steps": [
+    {"from": "adm", "to": "vx", "label": "POST …/threads.get/test-call", "title": "Start a test call", "note": "Phase 1 named the client `clientKey`; today it's `client`.", "payload": {"client": "mailmole", "subject": "user:1", "args": {"threadId": 1147, "maxMessages": 2}}},
+    {"from": "vx", "to": "vx", "label": "guard · zod · not prod · client", "title": "Admin checks", "note": "AdminAuthGuard ✓ → zod ✓ → `NODE_ENV` isn't production ✓ → client `mailmole` exists ✓ → `executor.call(...)`.", "where": "tool-test.service.ts:20"},
+    {"from": "vx", "to": "vdb", "label": "findTool (tool + provider + owner)", "title": "① Load", "where": "tool-executor.service.ts:56"},
+    {"from": "vdb", "to": "vx", "label": "tool 10, provider mailmole", "kind": "return", "title": "Rows", "payload": {"key": "mailmole.threads.get", "path": "/threads.get", "enabled": true, "provider": {"key": "mailmole", "owner": "mailmole", "kind": "http", "baseUrl": "http://localhost:3123/api/internal/agent-tools", "secretRef": "db:tool-signing", "timeoutMs": 5000, "enabled": true}}},
+    {"from": "vx", "to": "vx", "label": "② owner ✓  ③ args ✓", "title": "Access and args, before any network", "note": "Owner `mailmole` == caller `mailmole`. `{threadId: 1147, maxMessages: 2}` matches `argsSchema` (compiled once, cached by `updatedAt`)."},
+    {"from": "vx", "to": "vdb", "label": "secret db:tool-signing", "title": "④ Resolve the secret", "note": "Decrypted (AES-256-GCM) from `secrets`, owned by `mailmole`. Phase 1: read from the env var `TOOLS_SECRET_MAILMOLE`."},
+    {"from": "vx", "to": "vx", "label": "sha256(body) → canonical → HMAC", "title": "Sign", "note": "`body` is `JSON.stringify(args)`, hashed and sent as the same string. The canonical string:", "payload": "v1\n1763634512\n9f1c2a7e-3b0d-4c55-8e21-6d4f0a9b7c13\nmailmole\nuser:1\nmailmole.threads.get\n<sha256 hex of {\"threadId\":1147,\"maxMessages\":2}>", "where": "tool-signature.ts:12"},
+    {"from": "vx", "to": "guard", "label": "signed POST /threads.get", "title": "⑤ The request on the wire", "note": "Timeout 5 s, `redirect: 'error'`.", "payload": "POST http://localhost:3123/api/internal/agent-tools/threads.get\ncontent-type: application/json\nx-vortex-client: mailmole\nx-vortex-subject: user:1\nx-vortex-tool: mailmole.threads.get\nx-vortex-call-id: 9f1c2a7e-3b0d-4c55-8e21-6d4f0a9b7c13\nx-vortex-timestamp: 1763634512\nx-vortex-signature: v1=<64 hex>\n\n{\"threadId\":1147,\"maxMessages\":2}"},
+    {"from": "guard", "to": "guard", "label": "HMAC ✓ time ✓ client ✓ tool ✓", "title": "MailMole verifies", "note": "Over `req.rawBody`, with the current or previous secret, constant time. Then ±300 s, client `mailmole`, tool equals the route's `@VortexTool`.", "where": "vortex-signature.ts:8"},
+    {"from": "guard", "to": "mm", "label": "user:1 → vortexUserId = 1n", "title": "Subject to user", "note": "User 1 exists. The DTO (threadId ≥ 1, maxMessages 1–15) passes MailMole's global ValidationPipe."},
+    {"from": "mm", "to": "mm", "label": "WHERE id=1147 AND userId=1 · not restricted", "title": "Scoped, then filtered", "note": "Thread 1147 belongs to user 1 ✓. No restricted participant ✓. Latest 2 messages, reversed to oldest first, each ≤ 2000 chars."},
+    {"from": "mm", "to": "vx", "label": "200 { result } 2299 bytes", "kind": "return", "title": "The contract shape, no envelope", "payload": {"result": {"threadId": 1147, "subject": "…", "participants": ["…", "…"], "messages": [{"from": "…", "sentAt": "2026-11-18T09:12:00.000Z", "text": "…"}]}}},
+    {"from": "vx", "to": "vx", "label": "⑥ ≤ 1 MB ✓  ⑦ resultSchema ✓", "title": "Read with a cap, then validate", "where": "tool-executor.service.ts:76"},
+    {"from": "vx", "to": "adm", "label": "{ ok: true, attempts: 1, ms: 80 }", "kind": "return", "tone": "good", "title": "⑧ The result", "note": "One log line: tool, client, subject, ok, bytes, ms, attempts. **Never args or results.**", "payload": {"ok": true, "result": {"threadId": 1147, "subject": "…", "participants": ["…", "…"], "messages": ["…2…"]}, "ms": 80, "bytes": 2299, "attempts": 1}},
+    {"divider": "same path, three other endings"},
+    {"from": "mm", "to": "vx", "label": "403 RESTRICTED (thread 151)", "kind": "return", "tone": "bad", "title": "MailMole says no", "note": "A 4xx is final: no retry. Passed through with `origin: \"provider\"`.", "payload": {"ok": false, "code": "RESTRICTED", "origin": "provider", "status": 403, "attempts": 1}},
+    {"from": "mm", "to": "vx", "label": "404 NOT_FOUND (user 2's thread)", "kind": "return", "tone": "bad", "title": "Another user's thread looks missing", "payload": {"ok": false, "code": "NOT_FOUND", "origin": "provider", "status": 404, "attempts": 1}},
+    {"from": "vx", "to": "adm", "label": "TOOL_FORBIDDEN (as exprof)", "kind": "return", "tone": "bad", "title": "Vortex says no, before the network", "note": "Called with `client: \"exprof\"`: step ② fails. MailMole is never contacted.", "payload": {"ok": false, "code": "TOOL_FORBIDDEN", "origin": "vortex", "message": "Client \"exprof\" may not use \"mailmole.threads.get\"", "attempts": 0}}
+  ]
+}
+</script>
+</div>
+
+<h2>Bugs found along the way</h2>
+<ol>
+  <li><b>A Phase 0 bug: secrets in <code>.env</code> were invisible to Vortex.</b> <code>@nestjs/config</code> only copies the variables the settings schema returns, and the zod schema dropped unknown keys. So <code>TOOLS_SECRET_MAILMOLE</code> never reached <code>process.env</code>. The schema now passes unknown variables through (<code>.loose()</code>), with a regression test.</li>
+  <li><b>A misread review finding.</b> Chat search results go to your own screen, not to an LLM; only category summaries were a real leak.</li>
+  <li><b>A test that assumed secrets were read live.</b> They were read once at startup, so the test was rewritten and the docs said rotation needs a restart. (Since Phase 1.5, a <code>db:</code> secret takes effect on the next call.)</li>
+</ol>
+
+<!-- ============================================================ -->
+<h2>Trade-offs and limits</h2>
+<div class="table-wrap"><table>
+  <tr><th>Choice</th><th>Benefit</th><th>Cost or limit</th></tr>
+  <tr><td>Shared HMAC secret per provider</td><td>Simple, fast, no certificates</td><td>Both sides hold the secret; a leak on either side allows forged calls until it’s rotated</td></tr>
+  <tr><td>±300 s window, no call-id tracking</td><td>No state on the provider</td><td>A captured request can be replayed within 5 minutes. OK only because tools are read-only; write tools will need call-id tracking</td></tr>
+  <tr><td>One retry on 5xx / timeout / network</td><td>Rides out a blip</td><td>Only safe for read-only tools</td></tr>
+  <tr><td>Admin API, no UI, one admin key</td><td>Small surface for v1</td><td>The admin key is all-powerful; no per-person admins or audit log yet</td></tr>
+  <tr><td>Test call</td><td>Debug tools before agents exist</td><td>Can read any user’s data, hence off in production</td></tr>
+  <tr><td>No DELETE</td><td>Agent mappings reference tools by foreign key</td><td>Clean-up means disabling, not removing</td></tr>
+  <tr><td>Validation in code, not database CHECKs</td><td>No raw SQL; every problem reported at once</td><td>A manual <code>INSERT</code> in a console bypasses the rules</td></tr>
+</table></div>
+
+<h2>Related concepts</h2>
+<div class="table-wrap"><table>
+  <tr><th>Approach</th><th>What it proves</th><th>Why not (yet)</th></tr>
+  <tr><td><b>API key</b> (how apps call Vortex)</td><td>“I hold the key”</td><td>Doesn’t protect the body or the subject; a captured key works until revoked</td></tr>
+  <tr><td><b>HMAC signature</b> (Vortex → MailMole)</td><td>“I hold the secret <b>and</b> this exact request is unchanged and recent”</td><td>— chosen for v1</td></tr>
+  <tr><td><b>JWT signed by Vortex</b></td><td>The same, verified with a public key, so providers hold no secret</td><td>Needs key distribution and rotation; worth it with many providers</td></tr>
+  <tr><td><b>mTLS</b></td><td>Which machine is talking, at the network level</td><td>Certificate management, and it doesn’t bind the subject or the arguments</td></tr>
+  <tr><td><b>MCP</b></td><td>A standard tool protocol (discovery, calls)</td><td>Two first-party services needed the simplest secure option; MCP is a planned provider <code>kind</code></td></tr>
+</table></div>
+<p>Three separate secrets, three jobs: the <b>admin key</b> configures Vortex; <b>client keys</b> are for product backends calling Vortex; the <b>provider secret</b> is only between Vortex and one provider. Separate guards and separate hashes, so none works in another’s place.</p>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>Why is the tool key signed rather than the URL path?</summary><div>Proxies like nginx may rewrite paths, which would break valid signatures. The tool key is stable on both sides, and signing it stops a captured <code>threads.search</code> signature from being replayed against <code>threads.get</code> (MailMole also checks it against the route’s <code>@VortexTool</code>).</div></details>
+<details class="check"><summary>A tool’s args schema has a <code>userId</code> property. What happens, and why?</summary><div>Saving fails with a 422: <code>property "userId" looks like a user identity</code>. Args are chosen by the model; if a tool accepted a user id, a prompt injection could make it read someone else’s data. The user comes only from the signed <code>X-Vortex-Subject</code> header.</div></details>
+<details class="check"><summary>MailMole returns 503 once, then 200. And if it returns 404 instead?</summary><div>503 is retryable: the executor waits 200 ms and retries once with the same call id and a fresh signature, so the result is <code>ok</code> with <code>attempts: 2</code>. A 404 is a real answer: final, no retry, passed through as <code>NOT_FOUND</code> with <code>origin: "provider"</code>.</div></details>
+<details class="check"><summary>Why does MailMole need <code>rawBody: true</code>?</summary><div>The signature covers sha256 of the exact bytes Vortex sent. Re-serializing the parsed body can change spacing or key order, so the hash would differ and valid calls would fail. <code>req.rawBody</code> keeps the original bytes.</div></details>
+<details class="check"><summary>An ExProf agent is (by a bug) mapped to <code>mailmole.threads.get</code>. Does MailMole see the call?</summary><div>No. The executor’s access check (<code>AccessPolicy.canUseTool</code>) compares the provider’s owner with the calling client before any HTTP call, and returns <code>TOOL_FORBIDDEN</code> with <code>attempts: 0</code>.</div></details>
+<details class="check"><summary>Why can’t the CHECK constraints be written with Drizzle without raw SQL?</summary><div><code>check()</code> only takes a <code>sql`…`</code> template, and building the condition from operators made drizzle-kit emit a <code>$1</code> placeholder into the DDL, which Postgres rejects. So the rules moved into validators, and <code>no-raw-sql.spec.ts</code> keeps SQL out of the code.</div></details>
+
+<h2>Decisions</h2>
+<div class="callout decision"><span class="t">You, 2026-11-20</span><b>No raw SQL in code</b> (“can we avoid that from now?”). Query builder and relational API only; no CHECK constraints; business rules in validators; enforced by a test and written in <code>CLAUDE.md</code>.</div>
+<div class="callout decision"><span class="t">Phase 1 planning (assistant, approved with “ok start with phase 1”), 2026-11-20</span>
+<ul>
+  <li><b>HMAC-signed HTTP</b> for tools, not MCP or JWT: two first-party services, the simplest secure option.</li>
+  <li>The signature covers the <b>tool key, client, subject and a hash of the exact body</b>, not the URL path; versioned <code>v1=</code>; a shared test vector.</li>
+  <li><b>Truncation moves out of the executor</b> (prompt building does it).</li>
+  <li>MailMole: <code>rawBody: true</code>, <code>@RawResponse()</code> + its own error filter, nginx blocks <code>/api/internal/</code>.</li>
+  <li><b>Identity-like argument names rejected</b> at save time.</li>
+  <li>Test call <b>off in production</b>; <b>no DELETE</b> in v1.</li>
+</ul></div>
+<div class="callout decision"><span class="t">Changed later (Phase 1.5, 2026-11-21)</span>One <code>RegistryService</code> for admin and app routes; <code>secret_ref</code> with <code>db:</code> secrets (no redeploy, never readable back); provider kinds + adapters; <code>AccessPolicy</code>; manifests instead of the seed script. Chapter 03.</div>
+
+<h2>Where to read more</h2>
+<ul>
+  <li><a href="../tool-contract.md">docs/tool-contract.md</a>: headers, signature, test vector, response handling, provider rules, error codes, secrets and rotation</li>
+  <li><a href="../../plans/agent-runtime-v1.md">plans/agent-runtime-v1.md</a> § 6 (tool contract) and § 10 Phase 1 (1a–1e, outcome and deviations)</li>
+  <li><a href="../database.md">docs/database.md</a> § No raw SQL and § Rules</li>
+  <li><a href="../../src/modules/tools/">src/modules/tools/</a> (executor, adapter, signer, access policy, schema validator) · <a href="../../src/modules/registry/services/registry.service.ts">registry.service.ts</a> · <a href="../../src/modules/admin/">src/modules/admin/</a> · <a href="../../src/common/__tests__/no-raw-sql.spec.ts">no-raw-sql.spec.ts</a></li>
+  <li>MailMole: <code>mailmole-backend/src/modules/agent-tools/</code> (verifier, guard, tools), <code>src/modules/privacy/ai-eligibility.service.ts</code>, <code>vortex.manifest.json</code></li>
+  <li>Next: <a href="03-phase1_5-generalization.html">Chapter 03, Phase 1.5</a> turns “two known apps” into any number of apps.</li>
+</ul>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>

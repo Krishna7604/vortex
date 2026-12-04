@@ -1,0 +1,1577 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S3 Sessions · Vortex Learn</title>
+<link rel="stylesheet" href="assets/learn.css">
+</head>
+<body data-chapter="10-s3">
+<main class="content">
+
+<div class="eyebrow">Chapter 10 · Stream agents · S3</div>
+<h1>Sessions: conversations that remember</h1>
+<p class="lede">A CHAT agent talks in <b>sessions</b>. Every message is a <b>turn</b>, and everything that happens in it (the user’s text, each tool call, each agent call and that agent’s answer, the final reply) is stored as encrypted <b>events</b>. On the next message, earlier turns go back to the model, so “summarize the second one” works.</p>
+<div class="meta">
+  <span class="chip good">Built 2026-11-22</span>
+  <span class="chip good">Live on Bedrock 2026-11-23</span>
+  <span class="chip">116 unit · 109 e2e passing (15 new e2e)</span>
+  <span class="chip">migration 0006_sessions</span>
+  <span class="chip accent">plans/stream-agents.md § Sessions, § S3</span>
+</div>
+
+<div class="ask">
+  <p>“what are pending for building”</p>
+  <p>“ok build s3  and explain clearly what we have build”</p>
+  <p class="small muted" style="font-style:normal">2026-11-22. The requirement behind it was set on 2026-11-21 (plan decision D1, revised by you): chat history lives in Vortex, and it is the <b>entire transcript</b>, including tool calls, agent calls and <b>each called agent’s response</b>. The explanation came in four parts; this chapter keeps them.</p>
+</div>
+
+<nav class="toc" data-auto></nav>
+
+<h2>What was built</h2>
+<div class="built">
+  <div><b>Agent kinds</b><p>Every agent is <code>TASK</code> (inputs in, one output, <code>POST /v1/runs</code>) or <code>CHAT</code> (a conversation). CHAT agents get <code>memory</code>: 20 turns, 12k tokens, 30 days by default.</p></div>
+  <div><b>Sessions API</b><p>Create, list, get; send a message (JSON or SSE stream); read as the full <code>events</code> log or the <code>messages</code> chat view; delete one session or every session of a user.</p></div>
+  <div><b>The transcript</b><p>Three tables: <code>sessions</code> → <code>session_turns</code> → <code>session_events</code>. Event content is AES-256-GCM encrypted, bound to its position with AAD <code>&lt;sessionId&gt;:&lt;seq&gt;</code>.</p></div>
+  <div><b>Memory window</b><p>Earlier <code>SUCCEEDED</code> turns are rebuilt into the exact chat messages the model saw, tool and agent rounds included, newest whole turns first.</p></div>
+  <div><b>Turn lock</b><p>One turn per session at a time: one conditional <code>UPDATE</code> on <code>locked_at</code>. A second message gets <code>409 TURN_IN_PROGRESS</code>. A lock older than 180 s (crash) is taken over.</p></div>
+  <div><b>Cancellation + failures</b><p>Closing the connection aborts the model call, tools and sub-runs; the turn ends <code>CANCELLED</code>. Every failure ends as a recorded status, never a stuck session.</p></div>
+  <div><b>Retention</b><p>Sessions expire 30 days after last activity, each turn 30 days after it started. Expired rows are hidden at once and deleted by an hourly purge.</p></div>
+  <div><b>Save rules</b><p>CHAT needs TEXT output and <code>SECRETS_ENCRYPTION_KEY</code>; only TASK agents can be called by other agents. Plus a small fix: plain JSON runs now cancel when the caller disconnects.</p></div>
+</div>
+<div class="stats">
+  <div class="stat"><b>15</b><span>new e2e tests in <code>sessions.e2e-spec.ts</code></span></div>
+  <div class="stat"><b>4</b><span>pure unit tests for the memory rebuild (no Postgres)</span></div>
+  <div class="stat"><b>3</b><span>new tables, migration 0006</span></div>
+  <div class="stat"><b>180 s</b><span>after which an abandoned lock is taken over</span></div>
+</div>
+
+<div class="callout good"><span class="t">Live results</span>
+<b>2026-11-22:</b> on the dev server the session plumbing worked (both turns streamed <code>turn.started</code> / <code>turn.completed</code>, the transcript and <code>error</code> events were recorded), but every model call failed with <code>403 Bearer Token has expired</code> from Bedrock. The key had expired, which stopped every agent, MailMole’s included. A temporary CHAT agent <code>mailmole.s3-demo</code> was left in the local DB for a rerun.<br><br>
+<b>2026-11-23, after you renewed the key</b> (new value in <code>.env</code>, then a server restart: the watcher reloads on code changes, not env changes): two turns on Bedrock, about 2–3 s each, first text at about 2 s. Turn 2, <em>“suggest replies for that thread”</em>, called <code>suggest_replies({ threadId: 218 })</code>. The id 218 came from turn 1’s agent call, replayed by memory. That is the whole point of Part 2, working live. (The quality of the replies is the reply-suggester prompt, an open item, not S3.)</div>
+
+<div class="callout"><span class="t">Also shipped with S3</span>Tests went from parallel to <b>one e2e file at a time</b> (they share one database). Docs: <code>docs/api.md</code>, <code>docs/architecture.md</code>, <code>docs/database.md</code>, a new <code>src/modules/sessions/README.md</code>, and S3 ticked in the plan. Since the Vortex folder isn’t a git repo, a backup of the pre-S3 code was kept outside it.</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 1</span>The problem</h2>
+<p>Before S3 every run in Vortex stood alone: inputs in, one answer out, everything forgotten. That’s right for “label this email”. A chat breaks:</p>
+<div class="tabs">
+  <section data-tab="Before S3">
+    <pre class="plain">You:  "show Ravi's last emails"     → run 1: finds 5 threads
+You:  "summarize the second one"    → run 2: which "second one"? It knows nothing about run 1.</pre>
+    <p>And the history you asked for (who said what, which agents were called and what each one answered) had nowhere to live. Run rows hold only metadata (timings, codes, sizes), <b>never content</b>, by design since Phase 0.</p>
+  </section>
+  <section data-tab="After S3">
+    <pre class="plain">session 7a94…
+ ├ turn 1  "show Ravi's last emails"   → run 601   events: user, tool_call, tool_result, assistant
+ └ turn 2  "summarize the second one"  → run 603   the model gets turn 1 back, tool result included
+                                                   → knows "the second one" is thread 218</pre>
+    <p>The session is the memory. Run rows stay metadata-only; the session tables are the one deliberate place where content is stored, encrypted.</p>
+  </section>
+</div>
+
+<h2><span class="part">Part 1</span>The mental model: three levels</h2>
+<pre class="plain">session    one conversation: (client, end user = subject, CHAT agent)            table sessions
+ └─ turn   one user message → everything until its answer  = exactly one run      table session_turns
+     └─ event  one thing that happened, in order (seq 1, 2, 3 … per SESSION)       table session_events</pre>
+<p>A turn always maps to one run (<code>session_turns.run_id</code>). That run is a normal run, so the S2 run tree (<code>GET /v1/runs/:id</code> → <code>subRuns</code>) works unchanged. The events of one turn, from the e2e test with a tool and an agent called in the same model round:</p>
+<div class="table-wrap"><table>
+  <tr><th>seq</th><th>type</th><th>plaintext columns</th><th>encrypted <code>data</code></th></tr>
+  <tr><td>1</td><td><code>user_message</code></td><td></td><td><code>{ content: "What did Ravi send?" }</code></td></tr>
+  <tr><td>2</td><td><code>agent_call</code></td><td>name <code>summarize</code>, callId <code>call_1_0</code></td><td><code>{ agent: "…sum", arguments: { threadId: 7 } }</code></td></tr>
+  <tr><td>3</td><td><code>tool_call</code></td><td>name <code>echo_it</code>, callId <code>call_1_1</code></td><td><code>{ tool: "…echo", arguments: { q: "ravi" } }</code></td></tr>
+  <tr><td>4</td><td><code>agent_result</code></td><td>status <code>SUCCEEDED</code>, subRunId (the child’s run)</td><td><code>{ content, output: "A short summary.", usage }</code>: <b>the called agent’s response</b></td></tr>
+  <tr><td>5</td><td><code>tool_result</code></td><td>status <code>ok</code></td><td><code>{ content: "{\"found\":[…]}" }</code>: exactly what the model got</td></tr>
+  <tr><td>6</td><td><code>assistant_message</code></td><td></td><td><code>{ content: "Found: …" }</code></td></tr>
+</table></div>
+<p class="small muted">Two more types close a turn without an answer: <code>error</code> <code>{ status, reason }</code> and <code>cancelled</code> <code>{ reason }</code>. S4 later added a ninth, <code>artifact</code> <code>{ kind, ids? }</code> (see <a href="11-s4-artifacts.html">chapter 11</a>).</p>
+
+<h2><span class="part">Part 1</span>Two kinds of agent</h2>
+<div class="table-wrap"><table>
+  <tr><th></th><th>TASK (before S3)</th><th>CHAT (new)</th></tr>
+  <tr><td>Called with</td><td><code>POST /v1/runs</code></td><td><code>POST /v1/sessions/:id/messages</code></td></tr>
+  <tr><td>State</td><td>none</td><td>the session’s transcript</td></tr>
+  <tr><td>Output</td><td>TEXT or JSON</td><td>TEXT only (a chat answer)</td></tr>
+  <tr><td>Can be called by another agent</td><td>yes</td><td>no (decision D3)</td></tr>
+  <tr><td><code>memory</code></td><td>not allowed</td><td><code>{ maxTurns 1–50, maxTokens 1k–100k, retentionDays 1–365 }</code>, defaults 20 / 12 000 / 30</td></tr>
+</table></div>
+<p>A kind is a preset over the same engine (decision D2), not a second runtime. The runtime refuses the wrong door:</p>
+
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="126">
+<script type="text/x-code">
+    if (agent.kind === 'CHAT' && !chat) {
+      throw new BadRequestException({ code: 'AGENT_KIND_MISMATCH', message: `"${req.agent}" is a CHAT agent: talk to it in a session (POST /v1/sessions/:id/messages)` });
+    }
+    if (chat && agent.kind !== 'CHAT') {
+      throw new BadRequestException({ code: 'AGENT_KIND_MISMATCH', message: `"${req.agent}" is a TASK agent: run it with POST /v1/runs` });
+    }
+</script>
+<ol class="notes">
+  <li data-line="126"><code>chat</code> is only set by <code>runChat</code> (sessions). A CHAT agent run through <code>/v1/runs</code> would have no transcript and no memory, so it’s refused: <code>400 AGENT_KIND_MISMATCH</code>.</li>
+  <li data-line="129">The reverse: a TASK agent inside a session. Its prompt contract (one-shot <code>&lt;data&gt;</code> prompt, maybe JSON) isn’t a conversation.</li>
+</ol>
+</figure>
+
+<p>And the validator enforces the kind rules when the definition is saved:</p>
+<figure class="code" data-file="src/modules/agents/services/agent-validator.service.ts" data-start="71">
+<script type="text/x-code">
+    // Kinds: CHAT agents answer in a session (TEXT, encrypted transcript); only TASK agents have no memory.
+    if (doc.kind === 'CHAT') {
+      if (doc.outputMode !== 'TEXT') p('outputMode: CHAT agents answer in text (outputMode TEXT)');
+      if (!this.config.get<string>('SECRETS_ENCRYPTION_KEY')) p('kind: CHAT needs SECRETS_ENCRYPTION_KEY on this Vortex (session transcripts are stored encrypted)');
+      if (selfKey) {
+        const callers = await lookup.callers(selfKey);
+        if (callers.length) p(`kind: CHAT agents can't be called by other agents, and ${callers.join(', ')} call${callers.length === 1 ? 's' : ''} this one`);
+      }
+    } else if (doc.memory) {
+      p('memory: only CHAT agents have memory');
+    }
+</script>
+<ol class="notes">
+  <li data-line="73">A chat answer is prose that streams word by word. JSON output with a schema doesn’t fit a conversation.</li>
+  <li data-line="74">No key, no CHAT agent. Sessions refuse to run rather than store a transcript in plain text, so it’s better to fail at save time than at the first message (which would be <code>503 SESSIONS_UNAVAILABLE</code>).</li>
+  <li data-line="77">D3: called agents must be TASK. If <code>mailmole.thread-summarizer</code> is called by others, it can’t be switched to CHAT later. (The other half, “a mapping may only call TASK agents”, is checked on the caller’s <code>agents[]</code>.)</li>
+  <li data-line="79">TASK agents have no memory: a stray <code>memory</code> block is a save error, not silently ignored.</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 1</span>What one message does: <code>SessionsService.send()</code></h2>
+<p><code>POST /v1/sessions/:id/messages { content }</code> lands here. First half: checks, lock, memory, the turn row, the user’s message.</p>
+
+<figure class="code" data-file="src/modules/sessions/services/sessions.service.ts" data-start="132">
+<script type="text/x-code">
+  async send(client: AuthenticatedClient, id: string, body: SendMessageBody, opts: { emitter?: SseEmitter<TurnEvent>; signal?: AbortSignal } = {}): Promise<TurnResult> {
+    this.requireEnabled();
+    const s = await this.repo.find(client.id, id);
+    if (!s) throw notFound(id);
+    // Checked before taking the lock so these stay plain 4xx answers.
+    if (!s.agent.enabled) throw new ForbiddenException({ code: 'AGENT_DISABLED', message: `Agent "${s.agent.key}" is disabled` });
+    if (opts.emitter && s.agent.delivery !== 'stream') {
+      throw new NotAcceptableException({ code: 'STREAM_NOT_SUPPORTED', message: `Agent "${s.agent.key}" is not configured for streaming (delivery: response)` });
+    }
+    const memory = (s.agent.memory as AgentMemory | null) ?? DEFAULT_MEMORY;
+
+    const lockedAt = new Date();
+    if (!(await this.repo.lock(s.id, lockedAt))) {
+      throw new ConflictException({ code: 'TURN_IN_PROGRESS', message: 'This session is answering another message; send the next one when it finishes' });
+    }
+    let result: TurnResult | undefined;
+    try {
+      const history = await this.memory(s.id, memory);
+      const seqs = await this.repo.nextSeqs(s.id);
+      const turn = await this.repo.insertTurn({ sessionId: s.id, seq: seqs.turn, expiresAt: addDays(lockedAt, memory.retentionDays) });
+      const transcript = new TurnTranscript(this.repo, this.cipher, s.id, turn.id, seqs.event);
+      await transcript.append('user_message', { content: body.content });
+
+</script>
+<ol class="notes">
+  <li data-line="133">Without <code>SECRETS_ENCRYPTION_KEY</code> the transcript can’t be stored safely: <code>503 SESSIONS_UNAVAILABLE</code>.</li>
+  <li data-line="134"><code>find(client.id, id)</code>: the session must belong to <b>this client</b> and not be expired. Another app’s session looks exactly like a missing one (<code>404</code>), so ids can’t be probed.</li>
+  <li data-line="136">These checks run <b>before</b> the lock, so they stay plain errors and never leave a locked session or a half-made turn behind. Asking for a stream from a <code>delivery: response</code> agent is <code>406</code>.</li>
+  <li data-line="143"><code>lockedAt</code> is kept in a variable: it’s both the lock value and the proof of ownership when unlocking (Part 4).</li>
+  <li data-line="144">The atomic lock. <code>false</code> means another turn is running: <code>409 TURN_IN_PROGRESS</code>.</li>
+  <li data-line="149">The memory window is loaded <b>before</b> the new turn exists, so the new message can’t appear in its own history (it goes in separately as <code>chat.message</code>).</li>
+  <li data-line="150">Next turn number and next event seq. Plain <code>max(seq)+1</code> queries are safe only because the lock makes this request the single writer.</li>
+  <li data-line="151">The turn row starts <code>RUNNING</code>. Its own expiry is fixed now: <code>startedAt + retentionDays</code> (the turn clock, Part 3).</li>
+  <li data-line="153">The user’s message is written <b>first</b>, before any model call, so it’s on record even if everything after it crashes.</li>
+</ol>
+</figure>
+
+<p>Second half: run, record the end, unlock, and only then announce completion.</p>
+<figure class="code" data-file="src/modules/sessions/services/sessions.service.ts" data-start="155">
+<script type="text/x-code">
+      let run: RunResult;
+      try {
+        const emitter = opts.emitter && new TurnEmitter(opts.emitter, s.id, turn.seq);
+        run = await this.runtime.runChat(
+          client,
+          { agent: s.agent.key, subject: s.subject, inputs: body.inputs, context: body.context },
+          { history, message: body.content, recorder: transcript },
+          emitter,
+          opts.signal,
+        );
+      } catch (e) {
+        // Refused before the run started (e.g. invalid inputs): the message never happened.
+        await this.repo.deleteTurn(turn.id);
+        throw e;
+      }
+      await this.recordEnd(transcript, turn.id, run);
+      result = {
+        sessionId: s.id,
+        turn: turn.seq,
+        runId: run.runId,
+        status: run.status,
+        output: run.output,
+        ...(run.failReason ? { failReason: run.failReason } : {}),
+        agent: run.agent,
+        usage: run.usage,
+        ms: run.ms,
+        ...(run.artifacts ? { artifacts: run.artifacts } : {}),
+      };
+      return result;
+    } finally {
+      const now = new Date();
+      await this.repo.unlock(s.id, lockedAt, { lastActivityAt: now, expiresAt: addDays(now, memory.retentionDays) });
+      if (result && opts.emitter) {
+        const { sessionId: _s, turn: _t, agent: _a, artifacts: _r, ...rest } = result;
+        opts.emitter.emit({ type: 'turn.completed', sessionId: s.id, turn: result.turn, ...rest });
+      }
+    }
+  }
+</script>
+<ol class="notes">
+  <li data-line="157"><code>TurnEmitter</code> wraps the SSE emitter to speak in turns (below). JSON callers pass no emitter.</li>
+  <li data-line="158">The same runtime as every run, with three additions: kind checks, a chat prompt and recording. The <code>recorder</code> is the transcript; the runtime only knows its interface.</li>
+  <li data-line="163"><code>signal</code>: the controller aborts it when the caller disconnects (Part 4).</li>
+  <li data-line="165">The runtime <b>throws</b> only when it refuses before a run starts (bad <code>inputs</code> → 400). Then the message never happened: the turn and its <code>user_message</code> are deleted, so the history has no orphan question.</li>
+  <li data-line="170">After a run that started, the outcome is in <code>run.status</code>: <code>assistant_message</code>, <code>cancelled</code> or <code>error</code> is written, and the turn row gets its status and <code>runId</code>.</li>
+  <li data-line="181">Added by S4: JSON callers get the surfaced <code>artifacts</code> with the result (<a href="11-s4-artifacts.html">chapter 11</a>).</li>
+  <li data-line="184"><code>finally</code>: runs whether the turn succeeded, failed or threw. Unlock with our own <code>lockedAt</code>, set <code>lastActivityAt</code>, and push the session’s <code>expiresAt</code> forward (the session clock).</li>
+  <li data-line="187"><b>Only now</b> <code>turn.completed</code> goes out. An early version sent “completed” when the model finished; the client reacted by sending the next message while the session was still locked, and got 409. Holding the event until after the unlock removes that race.</li>
+  <li data-line="188">Strips fields the event doesn’t carry. <code>artifacts</code> (S4) is stripped on purpose: a streaming client already received each one as an <code>artifact</code> event.</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 1</span>How the runtime records without knowing about sessions</h2>
+<p>The runtime must not depend on session tables. It gets an <b>interface</b>; the sessions module supplies the implementation. This is dependency inversion: the lower layer defines the shape it needs, the higher layer plugs in.</p>
+
+<figure class="code" data-file="src/modules/runtime/types/runtime.types.ts" data-start="73">
+<script type="text/x-code">
+export interface CallOutcome {
+  /** The tool message the model receives. */
+  message: Extract<ChatMessage, { role: 'tool' }>;
+  /** 'ok', an error code (UNKNOWN_TOOL, ARGS_INVALID, …) or 'BLOCKED' (result withheld by the injection guard). */
+  status: string;
+  /** Agent calls that started a sub-run: the child's own result. */
+  subRun?: { runId: number | null; status: RunStatus; output: unknown; failReason?: string; usage: RunResult['usage'] };
+  /** The call succeeded and its mapping has `surface`. */
+  artifact?: Pick<Artifact, 'kind' | 'data' | 'ids'>;
+}
+
+/**
+ * Receives a CHAT turn's tool and agent calls as they happen (sessions write them to the
+ * transcript). Only the top-level run records; sub-runs keep their internals in the run tree.
+ */
+export interface TranscriptRecorder {
+  /** Every call the model asked for in one round, before any of them runs. */
+  calls(calls: { call: ToolCall; kind: 'tool' | 'agent'; target: string | null }[]): Promise<void>;
+  result(call: ToolCall, kind: 'tool' | 'agent', outcome: CallOutcome): Promise<void>;
+  /** A result that was surfaced (right after its result). */
+  artifact(call: ToolCall, artifact: NonNullable<CallOutcome['artifact']>): Promise<void>;
+}
+
+/** A CHAT turn: earlier turns (memory window), the new user message, and where calls are recorded. */
+export interface ChatTurn {
+  history: ChatMessage[];
+  message: string;
+  recorder: TranscriptRecorder;
+}
+</script>
+<ol class="notes">
+  <li data-line="75">S3 changed <code>runCall</code> to return a <code>CallOutcome</code> instead of just the message. The model still gets <code>message</code>.</li>
+  <li data-line="77"><code>status</code>: <code>ok</code>, an error code, or <code>BLOCKED</code> (the injection guard withheld the result). Stored as a plaintext column on the result event.</li>
+  <li data-line="79">For agent calls: the child’s own result (output, status, failReason, tokens, run id). This is how <code>agent_result</code> stores <b>the called agent’s response</b> and links to its sub-run.</li>
+  <li data-line="81">Added by S4 (artifacts).</li>
+  <li data-line="90">Every call of one model round, <b>before</b> any of them runs. Part 2 relies on this ordering to rebuild rounds.</li>
+  <li data-line="91">Each result as soon as its call finishes (calls run in parallel).</li>
+  <li data-line="93">Added by S4: a third method for surfaced results. In S3 the interface had two methods.</li>
+  <li data-line="97">What <code>runChat</code> receives: the memory window, the new message, and where to record.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="98">
+<script type="text/x-code">
+  /**
+   * One CHAT turn (sessions): the same pipeline with the memory window before the new message,
+   * every tool/agent call and result reported to `turn.recorder`. With an emitter: streamed.
+   */
+  runChat(caller: Caller, req: RunRequest, turn: ChatTurn, emitter?: RunEmitter, signal?: AbortSignal): Promise<RunResult> {
+    return this.execute(caller, req, new DbRunSink(this.db), { emitter, signal, chat: turn });
+  }
+</script>
+<ol class="notes">
+  <li data-line="102"><code>runChat</code> is a thin door into the same <code>execute()</code> that <code>run</code> and <code>runStream</code> use. Inside <code>execute</code>, <code>chat</code> switches to <code>assembleChatPrompt</code> (Part 2) and turns on recording.</li>
+</ol>
+</figure>
+
+<p>The recording itself sits in the model loop, where tool calls are answered:</p>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="309">
+<script type="text/x-code">
+          messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls });
+          const ctx: CallContext = { caller, subject: req.subject, context: req.context, runId, depth, deadline, budget, usage, signal, emitter };
+          // CHAT: the transcript gets every call first, then each result as it arrives.
+          const kindOf = (name: string) => offered.get(name)?.kind ?? 'tool';
+          await chat?.recorder.calls(res.toolCalls.map((call) => ({ call, kind: kindOf(call.name), target: offered.get(call.name)?.key ?? null })));
+          const results = await Promise.all(
+            res.toolCalls.map(async (call, i) => {
+              const outcome = await this.runCall(call, i, offered, limits.maxToolCallsPerStep, ctx, sink);
+              await chat?.recorder.result(call, kindOf(call.name), outcome);
+              if (outcome.artifact) {
+                // Surfaced: the client gets the validated result now; the model still gets it too.
+                const artifact: Artifact = { callId: call.id, name: call.name, ...outcome.artifact };
+                artifacts.push(artifact);
+                emitter?.emit({ type: 'artifact', ...artifact });
+                await chat?.recorder.artifact(call, outcome.artifact);
+              }
+              return outcome.message;
+            }),
+          );
+          messages.push(...results);
+</script>
+<ol class="notes">
+  <li data-line="309">The assistant’s calling message goes into the live <code>messages</code> array, as in every run.</li>
+  <li data-line="312">Is this name a tool or an agent? From the <code>offered</code> map; an unknown name (hallucinated) counts as a tool.</li>
+  <li data-line="313"><code>chat?.</code>: TASK runs and <b>sub-runs</b> pass no recorder, so nothing is recorded for them. Only the top-level chat run writes the transcript; a called agent’s own tool calls stay in its run tree. All calls of the round are written first.</li>
+  <li data-line="314">Calls run in parallel (S2).</li>
+  <li data-line="317">Each result is recorded the moment its call finishes, and <b>awaited</b>: the runtime doesn’t move on until the row is in Postgres.</li>
+  <li data-line="318">Lines 318–324 are S4: a surfaced result also becomes an <code>artifact</code> stream event and a transcript event with <code>{ kind, ids }</code>.</li>
+  <li data-line="328">The results go back to the model for its next step.</li>
+</ol>
+</figure>
+
+<h3><code>TurnTranscript</code>: the recorder</h3>
+<figure class="code" data-file="src/modules/sessions/services/turn-transcript.ts" data-start="28">
+<script type="text/x-code">
+  async append(
+    type: SessionEventType,
+    payload: EventPayload,
+    meta: { name?: string | null; callId?: string | null; subRunId?: number | null; status?: string | null } = {},
+  ): Promise<void> {
+    const seq = this.seq++;
+    await this.repo.insertEvent({
+      sessionId: this.sessionId,
+      turnId: this.turnId,
+      seq,
+      type,
+      name: meta.name ?? null,
+      callId: meta.callId ?? null,
+      subRunId: meta.subRunId ?? null,
+      status: meta.status ?? null,
+      sealed: this.cipher.seal(this.sessionId, seq, payload),
+    });
+  }
+</script>
+<ol class="notes">
+  <li data-line="31">Plaintext metadata: <code>name</code> (the name the model used, <code>exposeAs</code>), <code>callId</code> (pairs a call with its result), <code>subRunId</code>, <code>status</code>.</li>
+  <li data-line="33"><b>The seq is taken before the first <code>await</code>.</b> Two parallel results finishing together each reach this line in turn (JavaScript runs one piece of code at a time), so they get distinct, ordered numbers without asking the database. Safe only because the lock makes this turn the only writer for the session.</li>
+  <li data-line="34">One encrypted insert per event, before the runtime moves on. That’s the “recorded as it happens” rule: a crash mid-turn leaves everything up to the crash.</li>
+  <li data-line="43">Sealed with AAD <code>&lt;sessionId&gt;:&lt;seq&gt;</code> (Part 3). The seq is known before the insert, which is why it, not the row id, is in the AAD.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/sessions/services/turn-transcript.ts" data-start="47">
+<script type="text/x-code">
+  async calls(calls: { call: ToolCall; kind: 'tool' | 'agent'; target: string | null }[]): Promise<void> {
+    for (const { call, kind, target } of calls) {
+      const payload = kind === 'agent' ? { agent: target, arguments: call.arguments } : { tool: target, arguments: call.arguments };
+      await this.append(kind === 'agent' ? 'agent_call' : 'tool_call', payload, { name: call.name, callId: call.id });
+    }
+  }
+
+  async result(call: ToolCall, kind: 'tool' | 'agent', outcome: CallOutcome): Promise<void> {
+    const sub = outcome.subRun;
+    if (kind === 'agent') {
+      // The called agent's response: what it returned (output, or its fallback on failure) and its cost.
+      const payload = { content: outcome.message.content, ...(sub ? { output: sub.output, ...(sub.failReason ? { failReason: sub.failReason } : {}), usage: sub.usage } : {}) };
+      const status = outcome.status === 'ok' && sub ? sub.status : outcome.status;
+      await this.append('agent_result', payload, { name: call.name, callId: call.id, subRunId: sub?.runId ?? null, status });
+      return;
+    }
+    await this.append('tool_result', { content: outcome.message.content }, { name: call.name, callId: call.id, status: outcome.status });
+  }
+</script>
+<ol class="notes">
+  <li data-line="49"><code>target</code> is the real key (<code>mailmole.thread-summarizer</code>); <code>call.name</code> is what the model used (<code>summarize_thread</code>). Both are kept.</li>
+  <li data-line="50">Sequential <code>await</code> in a loop: the calls get consecutive seqs in the order the model asked.</li>
+  <li data-line="58"><b>The called agent’s response</b>: <code>content</code> (exactly the text the calling model got), plus the child’s <code>output</code> (or its fallback on failure), <code>failReason</code> and <code>usage</code>.</li>
+  <li data-line="59">Status: the child’s run status (<code>SUCCEEDED</code>) when it ran, or an error code like <code>ARGS_INVALID</code> (refused before starting) or <code>AGENT_FAILED</code>.</li>
+  <li data-line="60"><code>subRunId</code> links to the child’s run: <code>GET /v1/runs/:subRunId</code> shows its internals.</li>
+  <li data-line="63">A tool result stores only <code>content</code>: exactly what the model received (capped; or the <code>[blocked …]</code> placeholder if the guard withheld it).</li>
+</ol>
+</figure>
+
+<h3><code>TurnEmitter</code>: run events become turn events</h3>
+<figure class="code" data-file="src/modules/sessions/services/turn-transcript.ts" data-start="72">
+<script type="text/x-code">
+/**
+ * Session streams speak in turns: run.started becomes turn.started; run.completed is held back
+ * and replaced by turn.completed, which the session sends after the turn is recorded and the
+ * session unlocked (so a client reacting to it can send the next message straight away).
+ */
+export class TurnEmitter implements RunEmitter {
+  constructor(
+    private readonly out: SseEmitter<TurnEvent>,
+    private readonly sessionId: string,
+    private readonly turn: number,
+  ) {}
+
+  emit(e: RunEvent): void {
+    if (e.type === 'run.started') this.out.emit({ type: 'turn.started', sessionId: this.sessionId, turn: this.turn, runId: e.runId, agent: e.agent, revision: e.revision });
+    else if (e.type !== 'run.completed') this.out.emit(e);
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="85"><code>run.started</code> becomes <code>turn.started</code>, with the session id and turn number added: the client thinks in turns.</li>
+  <li data-line="86"><code>run.completed</code> is <b>dropped</b>: <code>send()</code> emits <code>turn.completed</code> itself, after recording and unlocking. Everything else (<code>text.delta</code>, <code>text.reset</code>, <code>tool.*</code>, <code>agent.*</code>, and S4’s <code>artifact</code>) passes through unchanged.</li>
+</ol>
+</figure>
+
+<h3>One streamed turn, end to end</h3>
+<div class="flow">
+<script type="application/json">
+{
+  "title": "“Find Ravi’s invoice email and tell me what it’s about”",
+  "subtitle": "Turn 1 of a new session: two model rounds (a tool, then an agent), streamed",
+  "intro": "Shaped like the live demo with `mailmole.s3-demo`; event and row shapes are exact, ids and timings are illustrative. Six lanes: MailMole’s backend, Vortex’s sessions layer (controller + `SessionsService`), the runtime, Postgres, the model, and the tool server / child agent. Press **Next**.",
+  "lanes": [
+    {"id": "app", "label": "MailMole", "sub": "backend"},
+    {"id": "svc", "label": "Sessions", "sub": "controller + service"},
+    {"id": "rt", "label": "Runtime", "sub": "execute()"},
+    {"id": "db", "label": "Postgres"},
+    {"id": "llm", "label": "Model", "sub": "Bedrock"},
+    {"id": "ext", "label": "Tool / child", "sub": "HTTP tool · sub-run"}
+  ],
+  "steps": [
+    {"from": "app", "to": "svc", "label": "POST /v1/sessions/:id/messages", "title": "MailMole sends the message", "note": "With `Accept: text/event-stream` and its client key. The browser only talks to MailMole (D4).", "payload": {"content": "Find Ravi's invoice email and tell me what it's about"}, "where": "sessions.controller.ts:53"},
+    {"from": "svc", "to": "svc", "label": "AbortController on res 'close'", "title": "Cancellation wired first", "note": "If MailMole’s connection closes before the answer, `abort.abort()` fires and the signal travels into the runtime (Part 4).", "where": "sessions.controller.ts:61"},
+    {"from": "svc", "to": "db", "label": "find · lock", "title": "Find the session, take the lock", "note": "`find` filters by `client_id` and `expires_at > now`. Then one conditional `UPDATE sessions SET locked_at = now WHERE id = … AND (locked_at IS NULL OR locked_at < now − 180 s)`: 1 row → we hold it.", "where": "sessions.repository.ts:51"},
+    {"from": "svc", "to": "db", "label": "memory → []", "title": "Memory window", "note": "Earlier SUCCEEDED turns, newest first, limit 20. This is turn 1, so there are none: `history = []`. (Flow 2 shows turn 2.)", "where": "sessions.service.ts:149"},
+    {"from": "svc", "to": "db", "label": "turn 1 RUNNING · seq 1 user_message", "title": "Turn row + the user’s message", "note": "`nextSeqs` → turn 1, event seq 1. The turn row is `RUNNING`, `expires_at = now + 30 d`. The message is encrypted and inserted **before** any model call.", "payload": {"session_turns": {"seq": 1, "status": "RUNNING"}, "session_events": {"seq": 1, "type": "user_message", "ciphertext": "Qm9Y1x…", "iv": "3kF0aW…", "tag": "Zr7pQ…"}}},
+    {"from": "svc", "to": "rt", "label": "runChat(history, message, recorder)", "title": "Into the shared engine", "note": "Kind check (CHAT in a session: OK), inputs, guard, then `assembleChatPrompt`.", "where": "sessions.service.ts:158"},
+    {"from": "rt", "to": "app", "label": "turn.started", "kind": "event", "title": "turn.started", "note": "`run.started` renamed by `TurnEmitter`.", "payload": {"type": "turn.started", "sessionId": "7a94c1e2-…", "turn": 1, "runId": 601, "agent": "mailmole.s3-demo", "revision": 1}},
+    {"divider": "model round 1"},
+    {"from": "rt", "to": "llm", "label": "[system, user] + tools", "title": "First model call", "note": "System prompt = `CHAT_PREAMBLE` + tools preamble + the agent’s instructions + the text contract. Tools offered: `search_mail`, `summarize_thread`, `suggest_replies`."},
+    {"from": "llm", "to": "rt", "label": "call search_mail", "kind": "return", "title": "The model asks for a tool", "payload": {"toolCalls": [{"id": "tooluse_a1", "name": "search_mail", "arguments": {"query": "invoice", "from": "ravi"}}]}},
+    {"from": "rt", "to": "db", "label": "seq 2 tool_call", "title": "recorder.calls(): every call of the round first", "note": "Plaintext: `type=tool_call name=search_mail call_id=tooluse_a1`. Encrypted: `{ tool: \"mailmole.threads.search\", arguments }`.", "where": "runtime.service.ts:313"},
+    {"from": "rt", "to": "app", "label": "tool.started", "kind": "event", "payload": {"type": "tool.started", "callId": "tooluse_a1", "name": "search_mail"}},
+    {"from": "rt", "to": "ext", "label": "signed POST /threads/search", "title": "Tool call (HMAC-signed)", "note": "Through `ToolExecutorService`, with the same `signal`."},
+    {"from": "ext", "to": "rt", "label": "{ threads: [...] }", "kind": "return", "title": "Validated result", "payload": {"threads": [{"threadId": 211, "subject": "Contract"}, {"threadId": 218, "subject": "Q3 invoice"}]}},
+    {"from": "rt", "to": "db", "label": "seq 3 tool_result", "title": "recorder.result()", "note": "`status=ok`, encrypted `{ content }`: the exact (capped, scanned) text the model will get."},
+    {"from": "rt", "to": "app", "label": "tool.finished", "kind": "event", "payload": {"type": "tool.finished", "callId": "tooluse_a1", "name": "search_mail", "ok": true, "ms": 180}},
+    {"divider": "model round 2"},
+    {"from": "rt", "to": "llm", "label": "+ assistant(calls) + tool", "title": "Second model call", "note": "The live messages now include the calling message and the tool result."},
+    {"from": "llm", "to": "rt", "label": "call summarize_thread", "kind": "return", "payload": {"toolCalls": [{"id": "tooluse_b2", "name": "summarize_thread", "arguments": {"threadId": 218}}]}},
+    {"from": "rt", "to": "db", "label": "seq 4 agent_call", "title": "Agent call recorded", "note": "A call after a result: a new round. Part 2’s rebuild depends on exactly this order."},
+    {"from": "rt", "to": "app", "label": "agent.started", "kind": "event", "payload": {"type": "agent.started", "callId": "tooluse_b2", "name": "summarize_thread", "agent": "mailmole.thread-summarizer"}},
+    {"from": "rt", "to": "ext", "label": "sub-run (S2)", "title": "The child agent runs", "note": "Same runtime, its own run row (`parentRunId` 601, depth 1), shared deadline, budget and signal. No recorder: its internals stay in the run tree."},
+    {"from": "ext", "to": "rt", "label": "child SUCCEEDED", "kind": "return", "payload": {"runId": 602, "status": "SUCCEEDED", "output": "Ravi asks for the Q3 invoice to be paid by Friday."}},
+    {"from": "rt", "to": "db", "label": "seq 5 agent_result", "title": "The called agent’s response, stored", "note": "Plaintext: `status=SUCCEEDED sub_run_id=602`. Encrypted: `{ content, output, usage }`.", "tone": "good"},
+    {"from": "rt", "to": "app", "label": "agent.finished", "kind": "event", "payload": {"type": "agent.finished", "callId": "tooluse_b2", "name": "summarize_thread", "agent": "mailmole.thread-summarizer", "status": "SUCCEEDED", "runId": 602, "ms": 900}},
+    {"divider": "model round 3: the answer"},
+    {"from": "llm", "to": "rt", "label": "streamed text", "kind": "return", "title": "Final answer streams"},
+    {"from": "rt", "to": "app", "label": "text.delta …", "kind": "event", "payload": {"type": "text.delta", "text": "Ravi's Q3 invoice email asks "}},
+    {"from": "rt", "to": "svc", "label": "RunResult SUCCEEDED", "kind": "return", "title": "Run finishes", "note": "`run.completed` is emitted by the runtime but swallowed by `TurnEmitter`."},
+    {"from": "svc", "to": "db", "label": "seq 6 assistant_message · turn SUCCEEDED", "title": "recordEnd", "note": "The answer is stored; the turn row gets `status`, `run_id`, `finished_at`."},
+    {"from": "svc", "to": "db", "label": "unlock (ours only)", "title": "finally: unlock", "note": "`UPDATE sessions SET locked_at = NULL, last_activity_at = now, expires_at = now + 30 d WHERE id = … AND locked_at = <ours>`."},
+    {"from": "svc", "to": "app", "label": "turn.completed", "kind": "event", "tone": "good", "title": "turn.completed, after the unlock", "note": "MailMole can send the next message immediately: the session is already free.", "payload": {"type": "turn.completed", "sessionId": "7a94c1e2-…", "turn": 1, "runId": 601, "status": "SUCCEEDED", "output": "Ravi's Q3 invoice email asks for payment by Friday…", "usage": {"promptTokens": 2140, "completionTokens": 96, "provider": "bedrock", "model": "…"}, "ms": 2900}}
+  ]
+}
+</script>
+</div>
+
+<h3>Trade-offs in Part 1</h3>
+<ul>
+  <li><b>One awaited database write per event.</b> A turn with 3 calls writes about 8 rows. Cheap next to model calls, and it’s what makes the history survive a crash.</li>
+  <li><b>A failed transcript write fails the turn</b> (<code>internal_error</code>). The choice: no answer, rather than an answer that is missing from the history you asked for.</li>
+  <li><b>The session holds what agents returned, not their internals.</b> Those stay in the run tree, linked by <code>subRunId</code>.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 2</span>Memory: the problem</h2>
+<p>A language model remembers nothing between calls. Every call to Bedrock is a fresh start. A chat only feels continuous because <b>the caller sends the earlier conversation again with every new message</b>. ChatGPT, Claude.ai and every chat app do the same. So for turn 2, Vortex must send something like:</p>
+<pre class="plain">system:    who you are, your rules
+user:      Find Ravi's invoice email…                       ← turn 1
+assistant: (calls search_mail {query: "invoice"})            ← turn 1
+tool:      {"threads":[{"threadId":211,…},{"threadId":218,…}]}
+assistant: (calls summarize_thread {threadId: 218})          ← turn 1
+tool:      Ravi asks for the Q3 invoice to be paid by Friday.
+assistant: Ravi's Q3 invoice email asks for payment by Friday…
+user:      suggest replies for that thread                   ← turn 2, the new message</pre>
+<p>Three questions: <b>where</b> does this come from (rebuilt from the stored events; nothing else is stored), <b>how much</b> (not everything: cost and the context limit), and <b>what exactly</b> (the tool rounds, not just the text).</p>
+
+<div class="callout"><span class="t">Why tool rounds are replayed, not just the text</span>Turn 1’s answer says “Ravi’s Q3 invoice email…”. It never mentions <b>218</b>. The thread id was only in the tool and agent messages. Replay only the text, and in turn 2 the model knows <em>what</em> “that thread” is about but not <em>which</em> thread: it must search again, or guess. Replaying the calls and results gives it the real data it saw. That is exactly what happened live: <code>suggest_replies({ threadId: 218 })</code>.</div>
+
+<pre class="plain">SessionsService.memory()     sessions.service.ts:219    load turns from the DB
+  └─ buildMemory()           session-memory.ts:72       choose which turns fit
+       └─ turnMessages()     session-memory.ts:10       one turn's events → chat messages
+assembleChatPrompt()         prompt-assembler.ts:33     system + memory + new message</pre>
+<p><code>session-memory.ts</code> is <b>pure</b>: no database, no network, events in and messages out. That’s why it has its own 4 unit tests that run without Postgres.</p>
+
+<h2><span class="part">Part 2</span>Step 1: load the candidates</h2>
+<figure class="code" data-file="src/modules/sessions/services/sessions.service.ts" data-start="218">
+<script type="text/x-code">
+  /** Earlier SUCCEEDED turns (at most maxTurns, then trimmed to maxTokens) as chat messages. */
+  private async memory(sessionId: string, memory: AgentMemory) {
+    const turns = await this.repo.turns(sessionId, { limit: memory.maxTurns, onlySucceeded: true });
+    return buildMemory(turns.reverse().map((t) => this.decode(sessionId, t)), memory.maxTokens);
+  }
+</script>
+<ol class="notes">
+  <li data-line="220"><code>onlySucceeded</code>: failed, cancelled and interrupted turns are left out. Replaying “user asked X, no answer” confuses the model; it may answer the old question again. <code>limit: maxTurns</code> applies <b>after</b> that filter, so 20 means 20 answered turns.</li>
+  <li data-line="221">The query returns newest first; <code>.reverse()</code> puts them oldest first, the order a conversation is read in. <code>decode</code> decrypts each event (an unreadable one comes back as <code>data: null</code>).</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/sessions/sessions.repository.ts" data-start="112">
+<script type="text/x-code">
+  /** Turns (newest first) with their events in order. */
+  turns(sessionId: string, opts: { limit: number; beforeSeq?: number; onlySucceeded?: boolean }, now = new Date()) {
+    return this.db.query.sessionTurns.findMany({
+      where: and(
+        eq(sessionTurns.sessionId, sessionId),
+        gt(sessionTurns.expiresAt, now),
+        opts.beforeSeq === undefined ? undefined : lt(sessionTurns.seq, opts.beforeSeq),
+        opts.onlySucceeded ? eq(sessionTurns.status, 'SUCCEEDED') : undefined,
+      ),
+      orderBy: desc(sessionTurns.seq),
+      limit: opts.limit,
+      with: { events: { orderBy: asc(sessionEvents.seq) } },
+    });
+  }
+</script>
+<ol class="notes">
+  <li data-line="117">Expired turns are invisible <b>at once</b>, to the API and to memory, even before the purge deletes them (Part 3).</li>
+  <li data-line="121"><code>desc(seq)</code> + <code>limit</code> = “the N most recent”. That’s why the service reverses.</li>
+  <li data-line="123">Each turn comes with its events already in <code>seq</code> order: one Drizzle relational query, no N+1.</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 2</span>Step 2: rebuild one turn, <code>turnMessages</code></h2>
+<p>The trickiest function in S3. It reads one turn’s events in order and rebuilds the messages the model actually exchanged.</p>
+<figure class="code" data-file="src/modules/sessions/services/session-memory.ts" data-start="9">
+<script type="text/x-code">
+/** One turn's events → its chat messages; null if the turn can't be replayed (unreadable or malformed). */
+export function turnMessages(events: DecodedEvent[]): ChatMessage[] | null {
+  const out: ChatMessage[] = [];
+  // One model round = the calls it asked for (one assistant message) + one result per call.
+  let round: { calls: ToolCall[]; results: Map<string, { name: string; content: string }> } | null = null;
+  const flush = () => {
+    if (!round) return;
+    const answered = round.calls.filter((c) => round!.results.has(c.id));
+    if (answered.length) {
+      out.push({ role: 'assistant', content: '', toolCalls: answered });
+      for (const c of answered) {
+        const r = round.results.get(c.id)!;
+        out.push({ role: 'tool', toolCallId: c.id, name: r.name, content: r.content });
+      }
+    }
+    round = null;
+  };
+
+  for (const e of events) {
+    if (e.data === null) return null;
+    switch (e.type) {
+      case 'user_message':
+        flush();
+        out.push({ role: 'user', content: String(e.data.content ?? '') });
+        break;
+      case 'tool_call':
+      case 'agent_call':
+        // A call after results starts the next round.
+        if (round && round.results.size > 0) flush();
+        round ??= { calls: [], results: new Map() };
+        if (e.callId && e.name) round.calls.push({ id: e.callId, name: e.name, arguments: e.data.arguments ?? {} });
+        break;
+      case 'tool_result':
+      case 'agent_result':
+        if (round && e.callId) round.results.set(e.callId, { name: e.name ?? '', content: String(e.data.content ?? '') });
+        break;
+      case 'assistant_message':
+        flush();
+        out.push({ role: 'assistant', content: String(e.data.content ?? '') });
+        break;
+      default: // error / cancelled / artifact: not part of what the model saw (an artifact's data is in its *_result)
+        break;
+    }
+  }
+  flush();
+  // A replayable turn starts with the user and ends with the assistant's answer.
+  if (out[0]?.role !== 'user' || out.at(-1)?.role !== 'assistant' || (out.at(-1) as { toolCalls?: unknown[] }).toolCalls?.length) return null;
+  return out;
+}
+</script>
+<ol class="notes">
+  <li data-line="13">One model <b>round</b> = one assistant message asking for N calls, then N results. <code>round</code> collects them until it’s complete.</li>
+  <li data-line="16"><code>answered</code>: a call with no result (the run was cut off mid-round) is <b>dropped</b>. A tool call without an answer is an invalid request for Bedrock.</li>
+  <li data-line="18">A replayed calling message has <code>content: ''</code>: any text the model wrote next to its calls isn’t kept. Rarely useful; saves tokens.</li>
+  <li data-line="21">Results are pushed in <b>call order</b>, not finish order (the unit test checks this): <code>tool</code> messages follow the order of the <code>toolCalls</code> they answer.</li>
+  <li data-line="28">One undecryptable event (e.g. the key changed) and the turn can’t be rebuilt honestly: the <b>whole turn</b> is skipped.</li>
+  <li data-line="37">This is where Part 1’s rule pays off. The recorder writes all of a round’s calls before any result, so a <b>call after a result</b> must start a <b>new</b> round. Without that ordering, two rounds would merge into one wrong round.</li>
+  <li data-line="39">Every call needs its <code>callId</code>: Bedrock pairs each <code>tool</code> message with its call by that id, and rejects a mismatch.</li>
+  <li data-line="43">The result is <code>data.content</code>, <b>the exact text the model received</b>. For an agent call: the agent’s returned content, not its <code>usage</code> or <code>subRunId</code> (those are for you, not the model). For a blocked result: the placeholder, so injected text is never replayed.</li>
+  <li data-line="49"><code>error</code> / <code>cancelled</code>: the model never saw them. S4 added <code>artifact</code> here: its data is already in the <code>*_result</code> before it.</li>
+  <li data-line="55">Valid only if it <b>starts with the user</b> and <b>ends with a plain assistant answer</b> (not a calling message). Anything else returns <code>null</code> and is skipped.</li>
+</ol>
+</figure>
+
+<p>Traced on turn 1 from the flow above (two sequential rounds):</p>
+<div class="table-wrap"><table>
+  <tr><th>seq</th><th>event</th><th>what <code>turnMessages</code> does</th><th><code>out</code> so far</th></tr>
+  <tr><td>1</td><td><code>user_message</code></td><td><code>flush()</code> (nothing), push user</td><td>user</td></tr>
+  <tr><td>2</td><td><code>tool_call</code> a1</td><td><code>round = { calls: [a1] }</code></td><td>user</td></tr>
+  <tr><td>3</td><td><code>tool_result</code> a1</td><td><code>round.results[a1]</code></td><td>user</td></tr>
+  <tr><td>4</td><td><code>agent_call</code> b2</td><td>round has results → <b>flush</b>; new <code>round = { calls: [b2] }</code></td><td>user, assistant(a1), tool(a1)</td></tr>
+  <tr><td>5</td><td><code>agent_result</code> b2</td><td><code>round.results[b2]</code></td><td>same</td></tr>
+  <tr><td>6</td><td><code>assistant_message</code></td><td>flush, then push the answer</td><td>user, assistant(a1), tool(a1), assistant(b2), tool(b2), assistant</td></tr>
+</table></div>
+<p>With the e2e turn (agent and tool called in the <b>same</b> round), seqs 2–3 are both calls, so there’s one round: <code>user → assistant(c1, c2) → tool(c1) → tool(c2) → assistant</code>. The test asserts exactly <code>system, user, assistant, tool, tool, assistant</code> on the next call.</p>
+
+<h2><span class="part">Part 2</span>Step 3: fit the budget, <code>buildMemory</code></h2>
+<figure class="code" data-file="src/modules/sessions/services/session-memory.ts" data-start="59">
+<script type="text/x-code">
+export function estimateTokens(messages: ChatMessage[]): number {
+  let chars = 0;
+  for (const m of messages) {
+    chars += m.content.length;
+    if (m.role === 'assistant' && m.toolCalls) for (const c of m.toolCalls) chars += c.name.length + JSON.stringify(c.arguments).length;
+  }
+  return Math.ceil(chars / CHARS_PER_TOKEN);
+}
+
+/**
+ * `turns`: oldest first. Keeps the newest turns that fit in `maxTokens` (a turn is kept whole or
+ * dropped whole, so tool calls never lose their results); older turns drop out first.
+ */
+export function buildMemory(turns: DecodedEvent[][], maxTokens: number): ChatMessage[] {
+  const kept: ChatMessage[][] = [];
+  let budget = maxTokens;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const messages = turnMessages(turns[i]);
+    if (!messages) continue;
+    const cost = estimateTokens(messages);
+    if (cost > budget) break;
+    budget -= cost;
+    kept.unshift(messages);
+  }
+  return kept.flat();
+}
+</script>
+<ol class="notes">
+  <li data-line="62">Message text…</li>
+  <li data-line="63">…plus each call’s name and JSON arguments (they cost tokens too).</li>
+  <li data-line="65"><b>4 characters ≈ 1 token</b> (<code>CHARS_PER_TOKEN</code>). Not Bedrock’s tokenizer (there’s none per provider here), but enough to stop requests growing without limit.</li>
+  <li data-line="75"><b>Newest first.</b> If something must be cut, cut the oldest: recent turns matter most for “the second one”.</li>
+  <li data-line="77">Unreplayable turn → <code>continue</code>: skip it, keep looking.</li>
+  <li data-line="79">Doesn’t fit → <b><code>break</code>, not <code>continue</code></b>. Skipping a big turn but keeping an older small one leaves a <b>gap</b>: the model would see turn 3 and turn 5 and not know turn 4 happened. Stopping keeps the window continuous.</li>
+  <li data-line="81"><b>Whole turns only</b>, added at the front so the result stays oldest first. Cutting inside a turn could leave a call without its result (invalid) or a question without its answer.</li>
+</ol>
+</figure>
+
+<div class="table-wrap"><table>
+  <tr><th>Setting</th><th>Default (range)</th><th>Applied by</th><th>Purpose</th></tr>
+  <tr><td><code>maxTurns</code></td><td>20 (1–50)</td><td>the DB query (<code>limit</code>)</td><td>caps how much is loaded and decrypted</td></tr>
+  <tr><td><code>maxTokens</code></td><td>12 000 (1k–100k)</td><td><code>buildMemory</code></td><td>caps what is sent: cost and the model’s context</td></tr>
+</table></div>
+<p>Two limits; the smaller one wins.</p>
+
+<div class="card" id="mw-lab">
+  <h3 style="margin-top:0">Try it: the memory window</h3>
+  <p class="small muted">A session with 8 turns; the user is sending turn 9. This runs the same rules as <code>repo.turns</code> + <code>buildMemory</code> + <code>assembleChatPrompt</code>. Token counts use 4 chars/token, like <code>estimateTokens</code>.</p>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px 24px;margin:8px 0 12px">
+    <label class="small"><b>maxTurns</b>: <span id="mw-turns-v">20</span><br><input id="mw-turns" type="range" min="1" max="20" value="20" style="width:100%"></label>
+    <label class="small"><b>maxTokens</b>: <span id="mw-tokens-v">12000</span><br><input id="mw-tokens" type="range" min="1000" max="14000" step="250" value="12000" style="width:100%"></label>
+    <label class="small"><input id="mw-tools" type="checkbox" checked> the agent <b>still offers tools</b></label>
+    <label class="small"><input id="mw-key" type="checkbox"> the key <b>changed after turn 2</b> (turns 1–2 unreadable)</label>
+  </div>
+  <div class="table-wrap"><table id="mw-table"></table></div>
+  <div id="mw-out" style="margin-top:10px"></div>
+  <p class="small muted" style="margin-bottom:0">Try: maxTokens 6000 (turn 4 doesn’t fit → <b>break</b>: turn 2 is dropped even though it would fit) · maxTurns 3 (FAILED/CANCELLED turns don’t count toward it) · untick tools (history keeps only user/assistant text, but the budget was already counted with tool rounds) · the key change.</p>
+</div>
+<script>
+(function () {
+  // Each message: [role, text, chars?, calls?]. chars overrides text length (big tool results).
+  const T = [
+    { n: 1, st: 'SUCCEEDED', m: [['user', "Find Ravi's invoice email and tell me what it's about"], ['call', 'search_mail', 0, [['search_mail', { query: 'invoice', from: 'ravi' }]]], ['tool', '{"threads":[…12 threads…]}', 8000], ['call', '', 0, [['summarize_thread', { threadId: 218 }]]], ['tool', 'Ravi asks for the Q3 invoice to be paid by Friday.', 260], ['assistant', "Ravi's Q3 invoice email asks for payment by Friday…", 180]] },
+    { n: 2, st: 'SUCCEEDED', m: [['user', 'suggest replies for that thread'], ['call', '', 0, [['suggest_replies', { threadId: 218 }]]], ['tool', '{"replies":[…3 options…]}', 600], ['assistant', 'Here are three ways to reply…', 300]] },
+    { n: 3, st: 'FAILED', why: 'llm_unavailable', m: [['user', 'and the contract one?']] },
+    { n: 4, st: 'SUCCEEDED', m: [['user', 'what else is unread from this week?'], ['call', '', 0, [['search_mail', { unread: true, since: '7d' }]]], ['tool', '{"threads":[…9 threads…]}', 6000], ['assistant', 'Nine unread threads this week…', 400]] },
+    { n: 5, st: 'CANCELLED', why: 'cancelled', m: [['user', 'draft a reply to the landlord']] },
+    { n: 6, st: 'SUCCEEDED', m: [['user', "show this week's newsletters"], ['call', '', 0, [['search_mail', { label: 'newsletters', since: '7d' }]]], ['tool', '{"threads":[…30 threads…]}', 16000], ['assistant', 'You got 30 newsletters…', 250]] },
+    { n: 7, st: 'SUCCEEDED', m: [['user', 'which can I archive?'], ['assistant', 'The promotional ones from…', 500]] },
+    { n: 8, st: 'SUCCEEDED', m: [['user', 'ok, summarize the second one'], ['call', '', 0, [['summarize_thread', { threadId: 230 }]]], ['tool', 'A weekly digest of…', 500], ['assistant', "It's a weekly digest…", 300]] },
+  ];
+  const NEW = 'and reply to Ravi';
+  const $ = (id) => document.getElementById(id);
+  const len = (x) => (x[2] || x[1].length);
+  const cost = (t) => Math.ceil(t.m.reduce((s, x) => s + (x[0] === 'call' ? 0 : len(x)) + (x[3] || []).reduce((a, c) => a + c[0].length + JSON.stringify(c[1]).length, 0), 0) / 4);
+  const chip = (txt, cls) => '<span class="chip ' + (cls || '') + '" style="white-space:nowrap">' + txt + '</span>';
+  function run() {
+    const maxTurns = +$('mw-turns').value, maxTokens = +$('mw-tokens').value, tools = $('mw-tools').checked, keyChanged = $('mw-key').checked;
+    $('mw-turns-v').textContent = maxTurns; $('mw-tokens-v').textContent = maxTokens.toLocaleString('en');
+    const verdict = {};
+    // repo.turns: SUCCEEDED only, newest first, limit maxTurns
+    const loaded = T.filter((t) => t.st === 'SUCCEEDED').sort((a, b) => b.n - a.n).slice(0, maxTurns);
+    T.forEach((t) => { if (t.st !== 'SUCCEEDED') verdict[t.n] = ['not loaded: ' + t.st + ' (only SUCCEEDED turns are replayed)', 'warn']; else if (!loaded.includes(t)) verdict[t.n] = ['not loaded: past maxTurns', '']; });
+    // buildMemory: newest first, skip unreplayable, break at first misfit
+    let budget = maxTokens, stopped = false; const kept = [];
+    for (const t of loaded) {
+      if (stopped) { verdict[t.n] = ['dropped: a newer turn did not fit (break keeps the window continuous)', 'warn']; continue; }
+      if (keyChanged && t.n <= 2) { verdict[t.n] = ['skipped: unreadable (data null → whole turn skipped)', 'warn']; continue; }
+      const c = cost(t);
+      if (c > budget) { verdict[t.n] = ['dropped: ' + c + ' tokens > ' + budget + ' left → break', 'warn']; stopped = true; continue; }
+      budget -= c; kept.unshift(t); verdict[t.n] = ['kept (' + c + ' tokens)', 'good'];
+    }
+    const rows = ['<tr><th>turn</th><th>status</th><th>user said</th><th>≈ tokens</th><th>verdict</th></tr>'];
+    T.forEach((t) => rows.push('<tr><td>' + t.n + '</td><td><code>' + t.st + '</code></td><td>' + t.m[0][1] + '</td><td>' + (t.st === 'SUCCEEDED' ? cost(t).toLocaleString('en') : '–') + '</td><td>' + chip(verdict[t.n][0], verdict[t.n][1]) + '</td></tr>'));
+    $('mw-table').innerHTML = rows.join('');
+    // assembleChatPrompt: system + history (filtered if no tools) + new user message
+    const msgs = ['system'];
+    kept.forEach((t) => t.m.forEach((x) => {
+      if (x[0] === 'call') { if (tools) msgs.push('assistant→' + x[3].map((c) => c[0]).join(',')); }
+      else if (x[0] === 'tool') { if (tools) msgs.push('tool'); }
+      else msgs.push(x[0]);
+    }));
+    msgs.push('user (new: “' + NEW + '”)');
+    const used = maxTokens - budget;
+    $('mw-out').innerHTML = '<p class="small" style="margin:0 0 6px"><b>Sent to the model</b> (' + msgs.length + ' messages, memory ≈ ' + used.toLocaleString('en') + ' of ' + maxTokens.toLocaleString('en') + ' tokens):</p><div style="display:flex;flex-wrap:wrap;gap:4px">' +
+      msgs.map((r) => chip(r, r.startsWith('user') ? 'accent' : r.startsWith('tool') || r.includes('→') ? '' : r === 'system' ? '' : 'good')).join('') + '</div>' +
+      (kept.some((t) => t.n === 1 || t.n === 2) && tools ? '<p class="small muted" style="margin:8px 0 0">Thread 218 is in the replayed tool messages: the model can resolve “Ravi”.</p>' : '<p class="small muted" style="margin:8px 0 0">Turns 1–2 are not in view: the model doesn’t know thread 218 any more; it would have to search again.</p>');
+  }
+  ['mw-turns', 'mw-tokens', 'mw-tools', 'mw-key'].forEach((id) => $(id).addEventListener('input', run));
+  run();
+})();
+</script>
+
+<h2><span class="part">Part 2</span>Step 4: assemble the prompt</h2>
+<figure class="code" data-file="src/modules/runtime/services/prompt-assembler.ts" data-start="29">
+<script type="text/x-code">
+/**
+ * CHAT turn: system prompt (same trust rules), the memory window as real chat turns, then the new
+ * user message. Exposed inputs (if any) go in a <data> block at the start of that message.
+ */
+export function assembleChatPrompt(opts: {
+  instructions: string;
+  trusted: Record<string, unknown>;
+  data: Record<string, unknown>;
+  hasTools?: boolean;
+  history: ChatMessage[];
+  message: string;
+}): ChatMessage[] {
+  const system = [CHAT_PREAMBLE, ...(opts.hasTools ? [TOOLS_PREAMBLE] : []), renderTemplate(opts.instructions, opts.trusted), TEXT_CONTRACT].join('\n\n');
+  const data = Object.keys(opts.data).length ? `<data>\n${JSON.stringify(opts.data, null, 2)}\n</data>\n\n` : '';
+  // Earlier tool/agent rounds can only be replayed while the agent offers tools (Bedrock rejects
+  // tool blocks without a tool config); otherwise the plain user/assistant text remains.
+  const history = opts.hasTools ? opts.history : opts.history.filter((m) => m.role !== 'tool' && !(m.role === 'assistant' && m.toolCalls?.length));
+  return [{ role: 'system', content: system }, ...history, { role: 'user', content: `${data}${opts.message}` }];
+}
+</script>
+<ol class="notes">
+  <li data-line="41">The system message is <b>rebuilt on every turn</b> from the agent’s <em>current</em> revision. It’s never stored in the session: edit the instructions and the next message uses them. <code>CHAT_PREAMBLE</code> says earlier turns come first and that a <code>&lt;data&gt;</code> block is untrusted.</li>
+  <li data-line="42">The <code>&lt;data&gt;</code> block (exposed inputs for <em>this</em> turn) goes in front of the <b>new</b> message only. Earlier turns’ inputs aren’t replayed.</li>
+  <li data-line="45">Bedrock rejects a request that contains tool messages when no tools are configured. If the agent had tools in turn 1 but they were removed since, replaying old tool rounds would make every request fail. So history falls back to plain user and assistant text.</li>
+  <li data-line="46"><code>[system, …memory, new message]</code>. Compare the TASK prompt: <code>[system, user(&lt;data&gt;)]</code>, one shot.</li>
+</ol>
+</figure>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Turn 2: “suggest replies for that thread”",
+  "subtitle": "How the memory window builds the messages array (the live demo, 2026-11-23)",
+  "intro": "Turn 1 (the previous flow) is SUCCEEDED and stored as 6 encrypted events, seq 1–6. Now the user sends turn 2. Watch how `that thread` becomes `threadId: 218`.",
+  "lanes": [
+    {"id": "app", "label": "MailMole"},
+    {"id": "svc", "label": "SessionsService"},
+    {"id": "db", "label": "Postgres"},
+    {"id": "mem", "label": "session-memory.ts", "sub": "pure"},
+    {"id": "rt", "label": "Runtime", "sub": "prompt-assembler"},
+    {"id": "llm", "label": "Model", "sub": "Bedrock"}
+  ],
+  "steps": [
+    {"from": "app", "to": "svc", "label": "POST …/messages", "payload": {"content": "suggest replies for that thread"}},
+    {"from": "svc", "to": "db", "label": "lock ✓", "title": "Lock taken", "note": "`locked_at` was NULL after turn 1’s `finally`."},
+    {"from": "svc", "to": "db", "label": "turns(limit 20, SUCCEEDED)", "title": "Load candidates", "note": "`ORDER BY seq DESC LIMIT 20`, expired turns excluded, each with its events by `seq`.", "where": "sessions.repository.ts:113"},
+    {"from": "db", "to": "svc", "label": "[turn 1 + 6 events]", "kind": "return", "title": "Rows (still encrypted)", "payload": [{"seq": 1, "status": "SUCCEEDED", "events": [{"seq": 1, "type": "user_message", "ciphertext": "…"}, {"seq": 2, "type": "tool_call", "name": "search_mail", "callId": "tooluse_a1"}, {"seq": 3, "type": "tool_result", "callId": "tooluse_a1", "status": "ok"}, {"seq": 4, "type": "agent_call", "name": "summarize_thread", "callId": "tooluse_b2"}, {"seq": 5, "type": "agent_result", "callId": "tooluse_b2", "status": "SUCCEEDED", "subRunId": 602}, {"seq": 6, "type": "assistant_message"}]}]},
+    {"from": "svc", "to": "svc", "label": "reverse + decode", "title": "Oldest first, decrypted", "note": "Each event is opened with AAD `<sessionId>:<seq>`. All 6 decrypt, so no `data: null`."},
+    {"from": "svc", "to": "mem", "label": "buildMemory(turns, 12000)", "where": "session-memory.ts:72"},
+    {"from": "mem", "to": "mem", "label": "turnMessages(turn 1)", "title": "Rebuild the turn", "note": "seq 1 → user. seq 2 → round [a1]. seq 3 → result a1. seq 4 is a **call after a result** → flush round 1, start round [b2]. seq 5 → result b2. seq 6 → flush, push the answer."},
+    {"from": "mem", "to": "mem", "label": "≈ 2 150 tokens ≤ 12 000 → keep", "title": "Fits", "note": "Mostly the search result (≈ 8 KB → ≈ 2 000 tokens). This cost repeats on every later message until the turn falls out of the window."},
+    {"from": "mem", "to": "svc", "label": "history: 6 messages", "kind": "return", "payload": [{"role": "user", "content": "Find Ravi's invoice email and tell me what it's about"}, {"role": "assistant", "content": "", "toolCalls": [{"id": "tooluse_a1", "name": "search_mail", "arguments": {"query": "invoice", "from": "ravi"}}]}, {"role": "tool", "toolCallId": "tooluse_a1", "name": "search_mail", "content": "{\"threads\":[{\"threadId\":211,…},{\"threadId\":218,…}]}"}, {"role": "assistant", "content": "", "toolCalls": [{"id": "tooluse_b2", "name": "summarize_thread", "arguments": {"threadId": 218}}]}, {"role": "tool", "toolCallId": "tooluse_b2", "name": "summarize_thread", "content": "Ravi asks for the Q3 invoice to be paid by Friday."}, {"role": "assistant", "content": "Ravi's Q3 invoice email asks for payment by Friday…"}]},
+    {"from": "svc", "to": "db", "label": "turn 2 · seq 7 user_message", "title": "Now the new turn exists", "note": "Seqs continue per session: turn 2’s first event is seq 7."},
+    {"from": "svc", "to": "rt", "label": "runChat({ history, message })"},
+    {"from": "rt", "to": "rt", "label": "assembleChatPrompt", "title": "[system, …history, new user]", "note": "8 messages. The agent still offers tools, so the tool rounds stay. No exposed inputs, so no `<data>` block.", "where": "prompt-assembler.ts:46"},
+    {"from": "rt", "to": "llm", "label": "8 messages + tool specs", "title": "Bedrock sees turn 1’s real data", "payload": ["system", "user", "assistant(toolCalls: search_mail)", "tool(search_mail)", "assistant(toolCalls: summarize_thread)", "tool(summarize_thread)", "assistant", "user: suggest replies for that thread"]},
+    {"from": "llm", "to": "rt", "label": "call suggest_replies {threadId: 218}", "kind": "return", "tone": "good", "title": "“that thread” resolved", "note": "The id came from the replayed `summarize_thread` call. This is what the live rerun showed.", "payload": {"toolCalls": [{"id": "tooluse_c3", "name": "suggest_replies", "arguments": {"threadId": 218}}]}},
+    {"from": "rt", "to": "app", "label": "agent.* · text.delta · … turn.completed", "kind": "event", "title": "The rest is Part 1 again", "note": "seq 8 agent_call, seq 9 agent_result, seq 10 assistant_message; unlock; `turn.completed` with `turn: 2`."}
+  ]
+}
+</script>
+</div>
+
+<h3>Trade-offs and limits of memory</h3>
+<ul>
+  <li><b>Earlier turns’ <code>inputs</code> and <code>context</code> aren’t replayed.</b> Only <code>body.content</code> is stored as <code>user_message</code>. Deliberate: context describes <em>now</em> (what’s on screen), so the app sends the current one with each message.</li>
+  <li><b>Big tool results are expensive in memory.</b> 8 KB of threads ≈ 2 000 tokens on <em>every</em> later message until the turn leaves the window. At S3 time the plan was a <code>record: "refs"</code> option in S4; S4 decided to keep full results and left <code>refs</code> as a possible later option (not built). See <a href="11-s4-artifacts.html">chapter 11</a>.</li>
+  <li><b>One huge recent turn can push out everything before it</b>: the price of the <code>break</code> (a continuous window).</li>
+  <li><b>No summarizing of old turns.</b> Turns past the window are gone from the model’s view (still in the stored transcript). Summary memory is a possible later addition and would cost an extra model call.</li>
+  <li><b>4 chars/token is approximate.</b> Non-English text and JSON use more tokens per character, so the real count can exceed <code>maxTokens</code>.</li>
+</ul>
+
+<div class="table-wrap"><table>
+  <tr><th></th><th>Session memory (this)</th><th>Run tree (S2)</th><th>Transcript (<code>GET …/events</code>)</th></tr>
+  <tr><td>Who reads it</td><td>the model, on the next turn</td><td>developers, debugging</td><td>your app or UI</td></tr>
+  <tr><td>Contents</td><td>only the text the model saw</td><td>timings, codes, sizes (no content)</td><td>everything, incl. usage, status, <code>subRunId</code></td></tr>
+  <tr><td>Trimmed</td><td>yes (turns and tokens)</td><td>no</td><td>no (paged by turn)</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 3</span>Encryption and storage: the problem</h2>
+<p>A transcript holds what people say to the assistant and what tools return. For MailMole that is <b>email content</b>: subjects, bodies, names, invoices. Once it sits in Postgres it can leak without anyone breaking into Vortex:</p>
+<ul>
+  <li>a backup or dump ends up somewhere it shouldn’t;</li>
+  <li>someone with read-only SQL access (support, analytics, a dashboard tool) runs <code>SELECT * FROM session_events</code>;</li>
+  <li>a disk snapshot is shared for debugging.</li>
+</ul>
+<p>Postgres/disk encryption only protects a stolen disk; anyone who can <em>query</em> still sees plain text. So Vortex encrypts each event <b>before it reaches Postgres</b> (application-level encryption at rest). The opposite requirement: the data <b>mustn’t live forever</b>. Hence retention.</p>
+
+<h2><span class="part">Part 3</span>What a row looks like</h2>
+<figure class="code" data-file="drizzle/0006_sessions.sql" data-start="3" data-lang="sql">
+<script type="text/x-code">
+CREATE TABLE "session_events" (
+	"id" bigint PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "session_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1),
+	"session_id" uuid NOT NULL,
+	"turn_id" bigint NOT NULL,
+	"seq" integer NOT NULL,
+	"type" "session_event_type" NOT NULL,
+	"name" text,
+	"call_id" text,
+	"sub_run_id" bigint,
+	"status" text,
+	"ciphertext" text NOT NULL,
+	"iv" text NOT NULL,
+	"tag" text NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+</script>
+<ol class="notes">
+  <li data-line="4">A numeric id: internal only, never in a URL. (<code>sessions.id</code> is a <b>UUID</b> instead: it goes to apps in URLs, and a random id can’t be guessed or counted. The real protection is still <code>client_id</code> in every query.)</li>
+  <li data-line="7"><code>seq</code>: the total order of what happened in the session.</li>
+  <li data-line="8">Lines 8–12 stay <b>plaintext</b>: <code>type</code>, <code>name</code>, <code>call_id</code>, <code>sub_run_id</code>, <code>status</code>. They describe <em>structure</em>, not content, so the server can list events, pair calls with results and join to the run tree without decrypting.</li>
+  <li data-line="13">The only encrypted part: <code>ciphertext</code>, <code>iv</code>, <code>tag</code>, all base64 in <code>text</code> columns.</li>
+</ol>
+</figure>
+<pre class="plain">seq=4  type=agent_result  name=summarize_thread  call_id=tooluse_b2  sub_run_id=602  status=SUCCEEDED
+ciphertext=Qm9Y1x…   iv=3kF0aW…   tag=Zr7pQ…</pre>
+<p>You can see <b>that</b> the summarizer was called and succeeded. You can’t see <b>what</b> it said.</p>
+
+<figure class="code" data-file="drizzle/0006_sessions.sql" data-start="45" data-lang="sql">
+<script type="text/x-code">
+ALTER TABLE "session_events" ADD CONSTRAINT "session_events_session_id_sessions_id_fk" FOREIGN KEY ("session_id") REFERENCES "public"."sessions"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "session_events" ADD CONSTRAINT "session_events_turn_id_session_turns_id_fk" FOREIGN KEY ("turn_id") REFERENCES "public"."session_turns"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "session_events" ADD CONSTRAINT "session_events_sub_run_id_agent_runs_id_fk" FOREIGN KEY ("sub_run_id") REFERENCES "public"."agent_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "session_turns" ADD CONSTRAINT "session_turns_session_id_sessions_id_fk" FOREIGN KEY ("session_id") REFERENCES "public"."sessions"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "session_turns" ADD CONSTRAINT "session_turns_run_id_agent_runs_id_fk" FOREIGN KEY ("run_id") REFERENCES "public"."agent_runs"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "sessions" ADD CONSTRAINT "sessions_client_id_clients_id_fk" FOREIGN KEY ("client_id") REFERENCES "public"."clients"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "sessions" ADD CONSTRAINT "sessions_agent_id_agents_id_fk" FOREIGN KEY ("agent_id") REFERENCES "public"."agents"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE UNIQUE INDEX "session_events_session_seq_uq" ON "session_events" USING btree ("session_id","seq");--> statement-breakpoint
+CREATE INDEX "session_events_turn_id_idx" ON "session_events" USING btree ("turn_id");--> statement-breakpoint
+CREATE INDEX "session_events_sub_run_id_idx" ON "session_events" USING btree ("sub_run_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "session_turns_session_seq_uq" ON "session_turns" USING btree ("session_id","seq");--> statement-breakpoint
+CREATE INDEX "session_turns_run_id_idx" ON "session_turns" USING btree ("run_id");--> statement-breakpoint
+CREATE INDEX "session_turns_expires_at_idx" ON "session_turns" USING btree ("expires_at");--> statement-breakpoint
+CREATE INDEX "sessions_client_subject_activity_idx" ON "sessions" USING btree ("client_id","subject","last_activity_at" DESC NULLS LAST);--> statement-breakpoint
+CREATE INDEX "sessions_agent_id_idx" ON "sessions" USING btree ("agent_id");--> statement-breakpoint
+CREATE INDEX "sessions_expires_at_idx" ON "sessions" USING btree ("expires_at");
+</script>
+<ol class="notes">
+  <li data-line="45">session → turns → events all <code>ON DELETE cascade</code>: deleting a session takes its whole transcript in one statement, no orphan rows.</li>
+  <li data-line="47"><code>sub_run_id</code> and <code>run_id</code> are <code>SET NULL</code>: runs have their own lifecycle; if a run is removed, the transcript stays and just loses the link.</li>
+  <li data-line="52">Unique <code>(session_id, seq)</code>: a bug that reuses a seq <b>fails the insert</b> instead of silently mixing up the order.</li>
+  <li data-line="57">Indexes on <code>expires_at</code> (turns here, sessions on line 60): the purge finds expired rows without scanning the table.</li>
+  <li data-line="58">Exactly the “my recent chats” query: <code>GET /v1/sessions?subject=…</code>, newest activity first.</li>
+</ol>
+</figure>
+
+<h2><span class="part">Part 3</span>AES-256-GCM, AAD and the sealed box</h2>
+<div class="table-wrap"><table>
+  <tr><th>Piece</th><th>What it does</th></tr>
+  <tr><td><b>AES-256</b></td><td>Scrambles the data with a 32-byte key. Without the key it’s unreadable.</td></tr>
+  <tr><td><b>GCM</b> + <b>tag</b></td><td>Adds a 16-byte authentication tag, a fingerprint of the ciphertext. If one bit changed, decryption fails and returns <em>nothing</em> rather than garbage: secrecy and tamper detection in one step.</td></tr>
+  <tr><td><b>IV</b></td><td>12 random bytes, new for <b>every</b> event. The same text encrypts differently each time, so equal messages can’t be spotted. Reusing an IV under one GCM key is catastrophic (it can expose the keystream and allow forgeries), hence always <code>randomBytes</code>.</td></tr>
+  <tr><td><b>AAD</b></td><td>“Additional authenticated data”: not encrypted, not stored, but <b>mixed into the tag</b>. To decrypt you must supply it again. Vortex uses <code>"&lt;sessionId&gt;:&lt;seq&gt;"</code>.</td></tr>
+</table></div>
+<p><b>The attack AAD blocks:</b> someone with <em>write</em> access to the DB (but not the key) copies an event’s ciphertext from session A into session B, or swaps two events. Without AAD it would decrypt fine and the transcript would be quietly forged. With AAD it’s opened with <code>"B:7"</code> instead of <code>"A:4"</code>, the tag check fails, the result is <code>null</code>.</p>
+
+<figure class="code" data-file="src/common/crypto/sealed-box.ts" data-start="7">
+<script type="text/x-code">
+const CIPHER = 'aes-256-gcm';
+const IV_BYTES = 12;
+
+/** Base64 columns as stored in the database. */
+export interface Sealed {
+  ciphertext: string;
+  iv: string;
+  tag: string;
+}
+
+export function seal(key: Buffer, plaintext: string, aad: string): Sealed {
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv(CIPHER, key, iv);
+  cipher.setAAD(Buffer.from(aad));
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return { ciphertext: ciphertext.toString('base64'), iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64') };
+}
+
+/** Plaintext, or null when the key is wrong, the AAD doesn't match, or the row was tampered with. */
+export function open(key: Buffer, sealed: Sealed, aad: string): string | null {
+  try {
+    const decipher = createDecipheriv(CIPHER, key, Buffer.from(sealed.iv, 'base64'));
+    decipher.setAAD(Buffer.from(aad));
+    decipher.setAuthTag(Buffer.from(sealed.tag, 'base64'));
+    return Buffer.concat([decipher.update(Buffer.from(sealed.ciphertext, 'base64')), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="8">12 bytes is GCM’s standard IV size.</li>
+  <li data-line="18">A fresh random IV on every call.</li>
+  <li data-line="20">Binds the ciphertext to its place (<code>"&lt;sessionId&gt;:&lt;seq&gt;"</code>).</li>
+  <li data-line="21"><code>update</code> encrypts; <code>final</code> finishes and <b>computes the tag</b>. The tag only exists after <code>final()</code>, which is why <code>getAuthTag()</code> comes after it.</li>
+  <li data-line="22">Base64, so it fits plain <code>text</code> columns. Overhead: about 33% plus 28 bytes per row, negligible for chat text.</li>
+  <li data-line="29">Must be the same AAD <code>seal()</code> used.</li>
+  <li data-line="30">The expected fingerprint.</li>
+  <li data-line="31"><code>final()</code> is where Node compares tags. A wrong key, wrong AAD or tampered row all <b>throw</b> here.</li>
+  <li data-line="32">…and become <code>null</code>, so a bad row can’t crash a request.</li>
+</ol>
+</figure>
+<p>This file is <b>shared</b>: <code>SecretsService</code> (client secrets, Phase 1.5) was switched to the same <code>seal</code>/<code>open</code>, with AAD <code>"&lt;ownerClientId&gt;:&lt;name&gt;"</code>. One implementation to get right instead of two.</p>
+
+<figure class="code" data-file="src/modules/sessions/services/transcript-cipher.ts" data-start="6">
+<script type="text/x-code">
+// Transcript payloads at rest: AES-256-GCM with SECRETS_ENCRYPTION_KEY, AAD "<sessionId>:<seq>"
+// (an event copied to another session or position won't decrypt). No key → sessions are disabled.
+@Injectable()
+export class TranscriptCipher {
+  private readonly key: Buffer | null;
+
+  constructor(config: ConfigService) {
+    const raw = config.get<string>('SECRETS_ENCRYPTION_KEY');
+    this.key = raw ? decodeKey(raw) : null;
+  }
+
+  get enabled(): boolean {
+    return this.key !== null;
+  }
+
+  seal(sessionId: string, seq: number, payload: Record<string, unknown>): Sealed {
+    if (!this.key) throw new Error('SECRETS_ENCRYPTION_KEY is not configured');
+    return seal(this.key, JSON.stringify(payload), `${sessionId}:${seq}`);
+  }
+
+  /** The payload, or null if it can't be decrypted (key changed, row tampered with or moved). */
+  open(sessionId: string, seq: number, row: Sealed): Record<string, unknown> | null {
+    if (!this.key) return null;
+    const text = open(this.key, row, `${sessionId}:${seq}`);
+    return text === null ? null : (JSON.parse(text) as Record<string, unknown>);
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="14">The key is read once at startup from <code>SECRETS_ENCRYPTION_KEY</code> (64 hex chars or base64; <code>decodeKey</code> requires exactly 32 bytes). No key → <code>null</code>.</li>
+  <li data-line="17"><code>enabled</code>: <code>send()</code> and <code>create()</code> call <code>requireEnabled()</code> → <code>503</code> without a key. Sessions <b>refuse to run</b> rather than store plain text.</li>
+  <li data-line="23">Payload object → JSON → sealed with the position AAD.</li>
+  <li data-line="29">Opened, then parsed back; <code>null</code> passes straight through.</li>
+</ol>
+</figure>
+
+<p>The e2e test that proves AAD works: it copies the user message’s ciphertext onto the assistant message’s row.</p>
+<figure class="code" data-file="__tests__/sessions.e2e-spec.ts" data-start="448">
+<script type="text/x-code">
+  it('a payload moved to another position does not decrypt (AAD) and is flagged unreadable', async () => {
+    const s = await open('jsonchat');
+    await say(s.id, 'secret words').expect(200);
+    const [u, a] = await t.db.query.sessionEvents.findMany({ where: eq(t.schema.sessionEvents.sessionId, s.id), orderBy: t.schema.sessionEvents.seq });
+    await t.db.update(t.schema.sessionEvents).set({ ciphertext: u.ciphertext, iv: u.iv, tag: u.tag }).where(eq(t.schema.sessionEvents.id, a.id));
+    const tr = await transcript(s.id);
+    expect(tr.turns[0].events[1]).toMatchObject({ type: 'assistant_message', unreadable: true, data: null });
+  });
+</script>
+<ol class="notes">
+  <li data-line="452">A valid ciphertext, iv and tag, just in the <b>wrong place</b> (seq 2 instead of seq 1).</li>
+  <li data-line="454">It doesn’t decrypt as the user’s text: it’s flagged <code>unreadable: true, data: null</code>.</li>
+</ol>
+</figure>
+
+<div class="table-wrap"><table>
+  <tr><th>Reader</th><th>Where</th><th>On an unreadable event</th></tr>
+  <tr><td><code>GET …/events</code></td><td><code>sessions.service.ts:95</code></td><td>the event with <code>unreadable: true, data: null</code>, so you see something is wrong</td></tr>
+  <tr><td><code>GET …/messages</code></td><td><code>sessions.service.ts:119</code></td><td><code>content: null</code></td></tr>
+  <tr><td>Memory</td><td><code>session-memory.ts:28</code></td><td>the whole turn is skipped (Part 2)</td></tr>
+</table></div>
+<p>When does it happen for real? Mainly when <b>the key changes</b>: every old transcript becomes unreadable; new turns work normally.</p>
+
+<h2><span class="part">Part 3</span>Retention: two clocks</h2>
+<pre class="plain">session.expiresAt = lastActivityAt + retentionDays   ← pushed forward on every turn (unlock, sessions.service.ts:186)
+turn.expiresAt    = startedAt      + retentionDays   ← fixed when the turn is created  (sessions.service.ts:151)</pre>
+<p>Why two? A chat you use daily for 3 months with 30-day retention: the <b>session</b> never expires (you keep using it), but messages from 2 months ago are deleted anyway. “Keep data 30 days” means <em>each message</em> is kept 30 days, not “forever while the chat is active”. Stop using it, and 30 days after the last message the whole session goes. Events have no expiry of their own: they cascade with their turn.</p>
+
+<h3>Hidden right away…</h3>
+<figure class="code" data-file="src/modules/sessions/sessions.repository.ts" data-start="23">
+<script type="text/x-code">
+  /** A live session of this client (with its agent), or undefined. */
+  find(clientId: number, id: string, now = new Date()) {
+    return this.db.query.sessions.findFirst({
+      where: and(eq(sessions.id, id), eq(sessions.clientId, clientId), gt(sessions.expiresAt, now)),
+      with: withAgent,
+    });
+  }
+</script>
+<ol class="notes">
+  <li data-line="26">Every read (<code>find</code>, <code>list</code>, <code>turns</code>) has <code>gt(expiresAt, now)</code>. The instant something expires it’s gone from the API <b>and</b> from the memory window, though the row still exists. Also: <code>eq(clientId)</code> on every session read.</li>
+</ol>
+</figure>
+
+<h3>…deleted within the hour</h3>
+<figure class="code" data-file="src/modules/sessions/services/session-purge.service.ts" data-start="5">
+<script type="text/x-code">
+// Retention: hourly, deletes sessions idle past their expiry and turns older than their agent's
+// memory.retentionDays (events cascade). Idempotent, so several instances may run it at once.
+// Reads already hide expired rows, so the purge only has to catch up, not be exact.
+@Injectable()
+export class SessionPurgeService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger('SessionPurge');
+  private timers: NodeJS.Timeout[] = [];
+
+  constructor(private readonly repo: SessionsRepository) {}
+
+  onModuleInit(): void {
+    // unref: a pending purge never keeps the process (or a test run) alive.
+    this.timers.push(setTimeout(() => void this.purge(), SESSION_PURGE_FIRST_DELAY_MS).unref());
+    this.timers.push(setInterval(() => void this.purge(), SESSION_PURGE_INTERVAL_MS).unref());
+  }
+
+  onModuleDestroy(): void {
+    for (const t of this.timers) clearTimeout(t);
+  }
+
+  async purge(now = new Date()): Promise<{ sessions: number; turns: number }> {
+    try {
+      const n = await this.repo.purgeExpired(now);
+      if (n.sessions || n.turns) this.logger.log(`purged ${n.sessions} expired sessions, ${n.turns} expired turns`);
+      return n;
+    } catch (e) {
+      this.logger.error(`purge failed: ${e instanceof Error ? e.message : String(e)}`);
+      return { sessions: 0, turns: 0 };
+    }
+  }
+}
+</script>
+<ol class="notes">
+  <li data-line="17">First purge 30 s after boot (clears any backlog soon after a deploy, without slowing startup)…</li>
+  <li data-line="18">…then hourly. <code>.unref()</code> tells Node “don’t keep the process alive just for this timer”; without it, tests and graceful shutdown would hang.</li>
+  <li data-line="22"><code>onModuleDestroy</code>: Nest clears the timers on shutdown.</li>
+  <li data-line="27">Idempotent: with 3 instances, all may purge in the same minute; a second <code>DELETE</code> of already-deleted rows matches nothing. No coordination needed.</li>
+  <li data-line="30">Errors are caught and logged: a failed purge never crashes the server; the next hour tries again. Because reads already hide expired rows, the purge only has to catch up, not be exact.</li>
+</ol>
+</figure>
+<figure class="code" data-file="src/modules/sessions/sessions.repository.ts" data-start="143">
+<script type="text/x-code">
+  /** Retention: whole sessions idle past their expiry, and turns older than their agent's retention. */
+  async purgeExpired(now = new Date()): Promise<{ sessions: number; turns: number }> {
+    const s = await this.db.delete(sessions).where(lt(sessions.expiresAt, now)).returning({ id: sessions.id });
+    const t = await this.db.delete(sessionTurns).where(lt(sessionTurns.expiresAt, now)).returning({ id: sessionTurns.id });
+    return { sessions: s.length, turns: t.length };
+  }
+</script>
+<ol class="notes">
+  <li data-line="145">Whole sessions idle past their expiry (turns and events cascade).</li>
+  <li data-line="146">Old turns of still-active sessions (their events cascade).</li>
+</ol>
+</figure>
+
+<h3>Deleting on demand</h3>
+<figure class="code" data-file="src/modules/sessions/sessions.repository.ts" data-start="127">
+<script type="text/x-code">
+  async delete(clientId: number, id: string): Promise<boolean> {
+    const rows = await this.db
+      .delete(sessions)
+      .where(and(eq(sessions.id, id), eq(sessions.clientId, clientId)))
+      .returning({ id: sessions.id });
+    return rows.length > 0;
+  }
+
+  async deleteBySubject(clientId: number, subject: string): Promise<number> {
+    const rows = await this.db
+      .delete(sessions)
+      .where(and(eq(sessions.clientId, clientId), eq(sessions.subject, subject)))
+      .returning({ id: sessions.id });
+    return rows.length;
+  }
+</script>
+<ol class="notes">
+  <li data-line="130">Scoped to the calling client: one app can’t delete another’s sessions. The cascade removes the whole transcript.</li>
+  <li data-line="138">Privacy / account closed: every session of that end user <b>for this client only</b>.</li>
+</ol>
+</figure>
+<div class="table-wrap"><table>
+  <tr><th>Action</th><th>Endpoint</th><th>Effect</th></tr>
+  <tr><td>Delete one chat</td><td><code>DELETE /v1/sessions/:id</code></td><td><code>204</code>; session → turns → events in one cascade</td></tr>
+  <tr><td>Delete a user’s data</td><td><code>DELETE /v1/subjects/:subject/sessions</code></td><td><code>{ deleted: n }</code></td></tr>
+  <tr><td>Agent deleted</td><td>(cascade)</td><td>its sessions go with it</td></tr>
+  <tr><td>Client deleted</td><td>(cascade)</td><td>everything goes</td></tr>
+</table></div>
+<p>Run rows are <b>not</b> deleted with a session. Fine: they never held content, only timings, codes and token counts.</p>
+
+<h3>Trade-offs in Part 3</h3>
+<ul>
+  <li><b>It doesn’t protect against a compromised Vortex server.</b> The key is in the process environment; whoever runs code there can decrypt. It protects data <em>at rest</em>: dumps, backups, SQL readers.</li>
+  <li><b>No key rotation yet.</b> Changing the key makes old transcripts unreadable (safe: nothing crashes, events show <code>unreadable</code>; but the old data is lost). Proper rotation (key id per row, background re-encryption) is a later step.</li>
+  <li><b>One key for all clients.</b> Per-client keys or a KMS would limit what one leaked key exposes. Not needed yet.</li>
+  <li><b>Metadata is visible.</b> Someone with DB access sees <em>that</em> user X called <code>search_mail</code> at 10:42, not what was searched. Accepted so listing, pairing and joins work without decrypting.</li>
+  <li><b>Hidden-but-not-deleted gap of up to 1 hour.</b> Fine for retention; explicit deletes are immediate.</li>
+  <li><b>Changing <code>retentionDays</code> only affects new expiry times.</b> Existing turns keep theirs; a session picks up the new value at its next turn.</li>
+</ul>
+
+<div class="tabs">
+  <section data-tab="Hashing vs encryption">
+    <div class="table-wrap"><table>
+      <tr><th></th><th>Hashing (API keys)</th><th>Encryption (secrets, transcripts)</th></tr>
+      <tr><td>Read back?</td><td>No, one way</td><td>Yes, with the key</td></tr>
+      <tr><td>Used when</td><td>you only need to <b>check</b> a value</td><td>you need the <b>original</b> back (the model needs the earlier text)</td></tr>
+      <tr><td>A leaked DB reveals</td><td>nothing usable</td><td>nothing, unless the key leaks too</td></tr>
+    </table></div>
+  </section>
+  <section data-tab="Disk vs application-level">
+    <div class="table-wrap"><table>
+      <tr><th></th><th>Disk encryption (Postgres/OS)</th><th>Application-level (this)</th></tr>
+      <tr><td>Protects against</td><td>a stolen disk</td><td>stolen disks, dumps, backups, SQL readers</td></tr>
+      <tr><td>Can a query see plain text?</td><td>yes</td><td>no</td></tr>
+      <tr><td>Cost</td><td>none for the app</td><td>encrypt/decrypt every row</td></tr>
+    </table></div>
+  </section>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="part">Part 4</span>Locking, cancellation, failures: the problem</h2>
+<ol>
+  <li><b>Two messages at once.</b> The user double-clicks Send, or has the chat open in two tabs.</li>
+  <li><b>The caller leaves.</b> The tab closes while the model is still thinking (up to 30 s, and tokens cost money).</li>
+  <li><b>Something breaks halfway.</b> The model is down, a tool times out, the session is deleted mid-turn, the server crashes.</li>
+</ol>
+<p>Without care: a corrupted transcript, a session stuck forever, or wasted money.</p>
+
+<h2><span class="part">Part 4</span>The turn lock</h2>
+<p>Without it, two concurrent requests would both load memory (<b>neither sees the other’s turn</b>), both call <code>nextSeqs()</code> and get <b>the same numbers</b> (one insert hits the unique index, or events interleave), and break the <code>this.seq++</code> trick, which assumes one writer. A conversation is a sequence; only one turn can run at a time.</p>
+<div class="table-wrap"><table>
+  <tr><th>Approach</th><th>Problem</th></tr>
+  <tr><td>A mutex in Node memory</td><td>Only works with one Vortex instance; with two, each has its own lock.</td></tr>
+  <tr><td><code>SELECT … FOR UPDATE</code> held for the whole turn</td><td>Holds a DB connection up to 2 minutes per chat; 10 active chats exhaust the pool.</td></tr>
+  <tr><td>Redis lock</td><td>Infrastructure Vortex doesn’t have.</td></tr>
+  <tr><td>Queue the second message</td><td>Complex, and a chat UI doesn’t need it: the user waits for the answer.</td></tr>
+  <tr><td><b>✓ A lease: <code>locked_at</code> + one conditional <code>UPDATE</code></b></td><td>Works across instances, holds no connection, no new infrastructure.</td></tr>
+</table></div>
+
+<figure class="code" data-file="src/modules/sessions/sessions.repository.ts" data-start="46">
+<script type="text/x-code">
+  /**
+   * Takes the session's turn lock (one turn at a time). Atomic in Postgres: of two concurrent
+   * requests only one UPDATE matches. A lock older than SESSION_LOCK_STALE_MS was abandoned
+   * (crash) and is taken over; that turn is marked FAILED 'interrupted'.
+   */
+  async lock(id: string, at: Date): Promise<boolean> {
+    const stale = new Date(at.getTime() - SESSION_LOCK_STALE_MS);
+    const rows = await this.db
+      .update(sessions)
+      .set({ lockedAt: at })
+      .where(and(eq(sessions.id, id), or(isNull(sessions.lockedAt), lt(sessions.lockedAt, stale))))
+      .returning({ id: sessions.id });
+    if (!rows.length) return false;
+    await this.db
+      .update(sessionTurns)
+      .set({ status: 'FAILED', failReason: 'interrupted', finishedAt: at })
+      .where(and(eq(sessionTurns.sessionId, id), eq(sessionTurns.status, 'RUNNING')));
+    return true;
+  }
+
+  /** Releases the lock taken at `lockedAt` (only if still ours) and records the activity. */
+  async unlock(id: string, lockedAt: Date, activity: { lastActivityAt: Date; expiresAt: Date }): Promise<void> {
+    await this.db
+      .update(sessions)
+      .set({ lockedAt: null, ...activity })
+      .where(and(eq(sessions.id, id), eq(sessions.lockedAt, lockedAt)));
+  }
+</script>
+<ol class="notes">
+  <li data-line="52">“Stale” = older than 180 s ago.</li>
+  <li data-line="55">In SQL: <em>set <code>locked_at = now</code> <b>only if</b> it’s empty (or very old), and tell me whether you did.</em></li>
+  <li data-line="56">The check and the write are <b>one statement</b>, so there’s no gap between “is it free?” and “take it”. A <code>SELECT</code> then an <code>UPDATE</code> would have exactly that gap, and both requests could pass the check.</li>
+  <li data-line="58">0 rows returned → someone else holds it → the service throws <code>409</code>.</li>
+  <li data-line="59">We got it. Any turn still <code>RUNNING</code> in this session can only be a crashed one (we’d have been refused otherwise): mark it <code>FAILED</code>, <code>interrupted</code>. Usually this matches nothing.</li>
+  <li data-line="71"><b>Compare-and-set</b>: release only if <code>locked_at</code> still holds <em>our</em> value. If a turn somehow ran past 180 s and another request took over, the slow turn must not clear the <em>new</em> owner’s lock (a third message could then run alongside).</li>
+</ol>
+</figure>
+
+<div class="callout"><span class="t">Why it’s safe at the same instant (what Postgres does)</span>
+<ol style="margin:0">
+  <li>A’s <code>UPDATE</code> finds the row, takes a <b>row lock</b>, writes <code>locked_at</code>.</li>
+  <li>B’s <code>UPDATE</code> reaches the same row and <b>waits</b> for A’s row lock.</li>
+  <li>A commits. Postgres (READ COMMITTED) <b>re-checks B’s <code>WHERE</code> against the new row version</b>: <code>locked_at IS NULL</code> is now false.</li>
+  <li>B updates 0 rows → <code>returning</code> empty → <code>lock()</code> returns <code>false</code> → <code>409 TURN_IN_PROGRESS</code>.</li>
+</ol>
+The row lock lasts one statement (milliseconds). The <b>lease</b> (<code>locked_at</code>) is what lasts for the turn. That’s why no connection is held.</div>
+
+<p>The e2e test: a slow turn, then a second message while <code>answering</code> is true.</p>
+<figure class="code" data-file="__tests__/sessions.e2e-spec.ts" data-start="377">
+<script type="text/x-code">
+  it('one turn at a time: a second message while one runs gets 409', async () => {
+    const s = await open('slow');
+    const first = say(s.id, 'one').then((r) => r);
+    await until(() => t.http().get(`/v1/sessions/${s.id}`).set(app.auth()).then((r) => r.body.answering), (v) => v === true);
+    const second = await say(s.id, 'two').expect(409);
+    expect(second.body.error).toBe('TURN_IN_PROGRESS');
+    expect((await first).body).toMatchObject({ status: 'SUCCEEDED', output: 'late' });
+    expect((await t.http().get(`/v1/sessions/${s.id}`).set(app.auth())).body.answering).toBe(false);
+  });
+</script>
+<ol class="notes">
+  <li data-line="380">Waits until <code>GET /sessions/:id</code> shows <code>answering: true</code> (from <code>locked_at</code>).</li>
+  <li data-line="381">The second message is refused with 409; nothing is recorded for it.</li>
+  <li data-line="383">The first turn is unaffected.</li>
+  <li data-line="384">…and the session is free afterwards.</li>
+</ol>
+</figure>
+
+<h3>A crash: the stale lock</h3>
+<p>If the server dies mid-turn, <code>finally</code> never runs: <code>locked_at</code> stays set and the turn stays <code>RUNNING</code>. Without a rule, the session would answer 409 forever.</p>
+<figure class="code" data-file="src/modules/sessions/constants/sessions.constants.ts" data-start="1">
+<script type="text/x-code">
+/**
+ * A turn's lock older than this is treated as abandoned (process crashed mid-turn). Longer than
+ * any turn can legitimately take: agent timeoutMs is at most 120 s and sub-runs share the deadline.
+ */
+export const SESSION_LOCK_STALE_MS = 180_000;
+</script>
+<ol class="notes">
+  <li data-line="3">It must be longer than any real turn, or a live turn could be taken over. <code>timeoutMs</code> is at most 120 s and sub-runs share the parent’s deadline (<code>Math.min(…, parent.deadline)</code>, <code>runtime.service.ts:138</code>), so no healthy turn outlives ~120 s. 180 s leaves margin.</li>
+</ol>
+</figure>
+<pre class="plain">10:00:00  turn 3 starts, lock taken                 server crashes at 10:00:20
+10:00:40  user sends again → 409   (lock is 40 s old: could still be a live turn)
+10:03:05  user sends again → lock is 185 s old → taken over
+          same lock() call: UPDATE session_turns SET status='FAILED', fail_reason='interrupted'
+                            WHERE session_id=… AND status='RUNNING'        (turn 3)
+          → turn 4 runs normally</pre>
+<p>Marking it <code>interrupted</code> records honestly what happened: turn 3 shows as failed in <code>/messages</code>, memory skips it (SUCCEEDED only), and whatever events it wrote before the crash are still there.</p>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "Two tabs, one session: the 409",
+  "subtitle": "A second message while a turn runs, then the same session after a crash",
+  "intro": "Tab A sends a message. Before it’s answered, tab B (or a double-click) sends another. Then a second scenario: the server dies mid-turn.",
+  "lanes": [
+    {"id": "ui", "label": "Browser", "sub": "tabs A and B"},
+    {"id": "app", "label": "MailMole", "sub": "backend"},
+    {"id": "svc", "label": "Vortex", "sub": "SessionsService"},
+    {"id": "db", "label": "Postgres", "sub": "sessions row"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "tab A: send “one”"},
+    {"from": "app", "to": "svc", "label": "POST …/messages", "payload": {"content": "one"}},
+    {"from": "svc", "to": "db", "label": "UPDATE … WHERE locked_at IS NULL", "title": "A takes the lease", "note": "1 row updated: `locked_at = 10:00:00.120`. The row lock is released as the statement ends; the lease remains.", "payload": {"returning": [{"id": "7a94c1e2-…"}]}},
+    {"from": "svc", "to": "svc", "label": "turn runs (model, tools…)", "title": "A’s turn in progress", "note": "`GET /v1/sessions/:id` now shows `answering: true`."},
+    {"from": "ui", "to": "app", "label": "tab B: send “two”"},
+    {"from": "app", "to": "svc", "label": "POST …/messages", "payload": {"content": "two"}},
+    {"from": "svc", "to": "db", "label": "same UPDATE", "title": "B’s attempt", "note": "`locked_at IS NULL` is false and the lock isn’t stale (< 180 s): **0 rows**. Had both arrived in the same millisecond, B would have waited on A’s row lock, then Postgres would re-check B’s WHERE on the new row version: same result.", "tone": "bad", "payload": {"returning": []}},
+    {"from": "svc", "to": "app", "label": "409 TURN_IN_PROGRESS", "kind": "return", "tone": "bad", "title": "Refused before anything is recorded", "note": "No memory loaded, no turn row, no event: the request never touched the transcript.", "payload": {"statusCode": 409, "error": "TURN_IN_PROGRESS", "message": "This session is answering another message; send the next one when it finishes"}},
+    {"from": "app", "to": "ui", "label": "“still answering…”", "kind": "return", "title": "The client’s job", "note": "No queue in Vortex. The natural UI: disable Send until `turn.completed`."},
+    {"from": "svc", "to": "db", "label": "unlock WHERE locked_at = ours", "title": "A finishes", "note": "recordEnd, then `finally`: compare-and-set unlock, `last_activity_at`, `expires_at` + 30 d."},
+    {"from": "svc", "to": "app", "label": "turn.completed (A)", "kind": "event", "tone": "good", "title": "Only after the unlock", "note": "A client that sends the next message on this event never hits 409."},
+    {"from": "app", "to": "svc", "label": "POST “two” again → 200", "tone": "good", "title": "B retries and runs as turn 2"},
+    {"divider": "another day: the server crashes mid-turn"},
+    {"from": "svc", "to": "svc", "label": "💥 crash at 10:00:20", "title": "finally never runs", "note": "`sessions.locked_at = 10:00:00`, turn 3 stays `RUNNING`."},
+    {"from": "app", "to": "svc", "label": "10:00:40 POST → 409", "tone": "bad", "title": "Too early to take over", "note": "The lock is 40 s old: it could be a live turn on another instance."},
+    {"from": "app", "to": "svc", "label": "10:03:05 POST", "title": "Lock is 185 s old"},
+    {"from": "svc", "to": "db", "label": "takeover + turn 3 → FAILED interrupted", "tone": "good", "title": "Stale lock taken over", "note": "`locked_at < now − 180 s` matches, so the UPDATE succeeds; the same `lock()` call marks the RUNNING turn `FAILED`, `interrupted`. Turn 4 runs normally.", "where": "sessions.repository.ts:59"}
+  ]
+}
+</script>
+</div>
+
+<h2><span class="part">Part 4</span>Cancellation: the caller leaves</h2>
+<pre class="plain">browser closes tab → MailMole closes its request to Vortex → TCP connection closes
+  → Express: res 'close' event                           sessions.controller.ts:62
+  → abort.abort()                                        AbortController
+  → abort.signal passed down:
+       SessionsService.send → runtime.runChat → execute
+          → gateway (Bedrock fetch)                      the HTTP call to the model is torn down
+          → tool HTTP calls / sub-runs                   same signal in CallContext</pre>
+<p>An <code>AbortSignal</code> is the standard JavaScript “stop” object; <code>fetch</code> understands it natively. When aborted, the in-flight request to Bedrock is torn down at once, so we <b>stop paying for tokens</b> nobody will read.</p>
+
+<figure class="code" data-file="src/modules/sessions/controllers/sessions.controller.ts" data-start="53">
+<script type="text/x-code">
+  @Post('sessions/:id/messages')
+  async send(
+    @CurrentClient() client: AuthenticatedClient,
+    @Param('id', idPipe) id: string,
+    @Body(new ZodValidationPipe(sendMessageBody)) body: SendMessageBody,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): Promise<void> {
+    const abort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abort.abort();
+    });
+    if (!String(req.headers.accept ?? '').includes('text/event-stream')) {
+      const result = await this.sessions.send(client, id, body, { signal: abort.signal });
+      if (!res.writableEnded && !abort.signal.aborted) res.status(200).json(result);
+      return;
+    }
+    const emitter = new SseEmitter<TurnEvent>(res);
+    try {
+      await this.sessions.send(client, id, body, { emitter, signal: abort.signal });
+    } catch (e) {
+      // Before the stream started (404/406/409/400): the exception filter sends the normal JSON error.
+      if (!emitter.started) throw e;
+      emitter.emit({ type: 'error', code: 'INTERNAL', message: 'Internal error' });
+    } finally {
+      if (emitter.started) emitter.end();
+    }
+  }
+</script>
+<ol class="notes">
+  <li data-line="61">One <code>AbortController</code> per request.</li>
+  <li data-line="62"><code>'close'</code> fires <b>every time</b> a response ends, including after a normal reply. <code>writableEnded</code> is true when <em>we</em> finished writing. So: “closed before we answered” = the caller left.</li>
+  <li data-line="65">JSON mode (no <code>text/event-stream</code> in <code>Accept</code>).</li>
+  <li data-line="67">Don’t write to a closed connection.</li>
+  <li data-line="70">Stream mode. The SSE emitter sends headers lazily on the first event…</li>
+  <li data-line="75">…so an error <b>before</b> the stream started (404/406/409/400) is rethrown and goes out as a normal JSON error from the exception filter.</li>
+  <li data-line="76">After the stream started, headers are gone: the only way to signal trouble is an SSE <code>error</code> event, with no internals.</li>
+  <li data-line="78">Always end the stream (and its 15 s keep-alive ping).</li>
+</ol>
+</figure>
+
+<p>Inside the runtime, the signal is checked at safe points and every path ends in a normal <code>finish</code>, not a throw:</p>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="167">
+<script type="text/x-code">
+    const cancelled = () => finish('CANCELLED', agent.fallbackOutput, 'cancelled');
+
+    try {
+      // Step 3: TOOL inputs, layer by layer.
+      const unresolved = await this.resolveToolInputs(agent, values, system, { caller, subject: req.subject, runId, deadline, signal }, sink);
+      if (signal?.aborted) return await cancelled();
+      if (unresolved) return await finish('INPUT_UNRESOLVED', agent.fallbackOutput, unresolved);
+</script>
+<ol class="notes">
+  <li data-line="167"><code>cancelled()</code> = <code>finish('CANCELLED', fallbackOutput, 'cancelled')</code>. The run <b>finishes normally</b> with a status, so <code>send()</code> carries on: it records a <code>cancelled</code> event, the turn becomes <code>CANCELLED</code>, <code>finally</code> unlocks.</li>
+  <li data-line="172">Checkpoint 1: after TOOL inputs are resolved. Checkpoint 2 is before every model call (line 250).</li>
+</ol>
+</figure>
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="272">
+<script type="text/x-code">
+        } catch (e) {
+          if (e instanceof LlmAbortedError || signal?.aborted) return await cancelled();
+          if (e instanceof LlmStreamBrokenError) {
+            await sink.step({ kind: 'LLM_CALL', name: e.provider, ok: false, code: 'STREAM_BROKEN' });
+            return await finish('FAILED', agent.fallbackOutput, 'stream_broken');
+          }
+          if (!(e instanceof LlmUnavailableError)) throw e;
+          await sink.step({ kind: 'LLM_CALL', name: e.attempts.map((a) => a.provider).join('|') || 'none', ok: false, code: 'LLM_UNAVAILABLE' });
+          sink.trace('llmErrors', e.attempts);
+          return await finish('FAILED', agent.fallbackOutput, Date.now() >= deadline ? 'timeout' : 'llm_unavailable');
+</script>
+<ol class="notes">
+  <li data-line="273">Checkpoint 3: the model call threw because the signal aborted the fetch (<code>LlmAbortedError</code>), or it threw for another reason after the signal fired. Either way: cancelled, not failed.</li>
+  <li data-line="276">A stream that breaks mid-answer: no fallback to another provider after the first byte (S1 rule).</li>
+  <li data-line="281">Model unavailable: <code>timeout</code> if the deadline passed, otherwise <code>llm_unavailable</code>. A <code>FAILED</code> status, not an exception.</li>
+</ol>
+</figure>
+<p>Because cancellation ends the turn normally, the user can send again immediately: no 180 s wait. The stale-lock path is only for crashes. The same disconnect handling was added to plain <code>POST /v1/runs</code> JSON calls in this step (before, only streams cancelled); the last e2e test covers it.</p>
+
+<div class="flow">
+<script type="application/json">
+{
+  "title": "The tab closes mid-answer",
+  "subtitle": "A client disconnect cancels the model call, and the session is free at once",
+  "intro": "Modeled on the e2e test “closing the stream cancels the turn; the session is free again” (a slow model that streams `Thinking ` and then waits).",
+  "lanes": [
+    {"id": "ui", "label": "Browser"},
+    {"id": "app", "label": "MailMole"},
+    {"id": "ctl", "label": "Controller", "sub": "SessionsController"},
+    {"id": "rt", "label": "Service + runtime"},
+    {"id": "llm", "label": "Model"},
+    {"id": "db", "label": "Postgres"}
+  ],
+  "steps": [
+    {"from": "ui", "to": "app", "label": "send"},
+    {"from": "app", "to": "ctl", "label": "POST …/messages (SSE)", "payload": {"content": "start then leave"}},
+    {"from": "ctl", "to": "ctl", "label": "res.on('close', …)", "title": "Listener armed", "where": "sessions.controller.ts:62"},
+    {"from": "ctl", "to": "rt", "label": "send(…, { emitter, signal })", "title": "Lock, memory, turn, user_message (seq 1)"},
+    {"from": "rt", "to": "llm", "label": "streaming fetch (signal)", "title": "Model call carries the signal"},
+    {"from": "rt", "to": "app", "label": "turn.started · text.delta", "kind": "event", "payload": {"type": "text.delta", "text": "Thinking "}},
+    {"from": "ui", "to": "app", "label": "tab closed", "tone": "bad", "title": "The user leaves", "note": "MailMole aborts its own request to Vortex."},
+    {"from": "app", "to": "ctl", "label": "TCP close", "kind": "return", "tone": "bad", "title": "res 'close' with writableEnded = false", "note": "So the caller left before the answer: `abort.abort()`."},
+    {"from": "rt", "to": "llm", "label": "fetch aborted", "tone": "bad", "title": "Bedrock request torn down", "note": "No more tokens generated (those already generated are billed)."},
+    {"from": "rt", "to": "rt", "label": "LlmAbortedError → cancelled()", "title": "finish('CANCELLED', fallbackOutput, 'cancelled')", "where": "runtime.service.ts:273"},
+    {"from": "rt", "to": "db", "label": "seq 2 cancelled · turn CANCELLED · unlock", "title": "Recorded, then free", "note": "`recordEnd` writes `cancelled { reason: \"cancelled\" }`, the turn row becomes CANCELLED, `finally` unlocks. `turn.completed` has nobody to reach: the connection is gone.", "payload": {"events": ["user_message", "cancelled"], "turn": {"status": "CANCELLED", "failReason": "cancelled"}}},
+    {"from": "app", "to": "ctl", "label": "later: GET …/messages", "title": "What the chat view shows", "payload": {"messages": [{"turn": 1, "role": "user", "content": "start then leave"}, {"turn": 1, "role": "assistant", "content": null, "status": "CANCELLED", "failReason": "cancelled"}]}},
+    {"from": "app", "to": "ctl", "label": "next message → 200", "tone": "good", "title": "No 180 s wait", "note": "The lock was released normally. Memory won’t replay the cancelled turn (SUCCEEDED only)."}
+  ]
+}
+</script>
+</div>
+
+<h2><span class="part">Part 4</span>Every failure, and where it shows up</h2>
+<div class="table-wrap"><table>
+  <tr><th>What happens</th><th>HTTP answer</th><th>Transcript</th><th>Turn</th><th>Replayed later?</th></tr>
+  <tr><td>Session missing, other client’s, or expired</td><td>404</td><td>nothing</td><td>none</td><td>–</td></tr>
+  <tr><td>Agent disabled / stream not allowed / no key</td><td>403 / 406 / 503</td><td>nothing (checked <b>before</b> the lock)</td><td>none</td><td>–</td></tr>
+  <tr><td>A turn already running</td><td>409 <code>TURN_IN_PROGRESS</code></td><td>nothing</td><td>none</td><td>–</td></tr>
+  <tr><td>Bad <code>inputs</code> (refused before the run starts)</td><td>400</td><td><b>turn deleted</b> with its <code>user_message</code></td><td>gone</td><td>–</td></tr>
+  <tr><td>Model down / timeout / bad output / too many steps / token budget</td><td><b>200</b>, <code>status: FAILED</code>, <code>failReason</code></td><td>user_message, any calls/results, <code>error</code></td><td>FAILED</td><td>no</td></tr>
+  <tr><td>Caller disconnected</td><td>(nobody to answer)</td><td>user_message, …, <code>cancelled</code></td><td>CANCELLED</td><td>no</td></tr>
+  <tr><td>Transcript write fails mid-run</td><td>200, <code>FAILED internal_error</code></td><td>up to the failed write</td><td>FAILED</td><td>no</td></tr>
+  <tr><td>Session deleted during the turn</td><td>200 or 404</td><td>gone (cascade)</td><td>gone</td><td>–</td></tr>
+  <tr><td>Server crash</td><td>(connection drops)</td><td>up to the crash</td><td>RUNNING → FAILED <code>interrupted</code> at the next takeover</td><td>no</td></tr>
+  <tr><td>Unexpected error after the stream started</td><td>SSE <code>error</code> <code>INTERNAL</code>, stream ends</td><td>depends where</td><td>depends</td><td>no</td></tr>
+</table></div>
+<p><b>Why 200 for a failed turn?</b> The HTTP request worked; the <em>run</em> didn’t produce an answer. Same contract as <code>/v1/runs</code>: the outcome is in <code>status</code>, and <code>output</code> is the agent’s <code>fallbackOutput</code>. A 4xx means “your request was wrong”.</p>
+
+<figure class="code" data-file="src/modules/sessions/services/sessions.service.ts" data-start="205">
+<script type="text/x-code">
+  /** The answer, or why there is none. Written after the run; failures here don't change the result. */
+  private async recordEnd(transcript: TurnTranscript, turnId: number, run: RunResult): Promise<void> {
+    try {
+      if (run.status === 'SUCCEEDED') await transcript.append('assistant_message', { content: run.output });
+      else if (run.status === 'CANCELLED') await transcript.append('cancelled', { reason: run.failReason ?? 'cancelled' }, { status: run.status });
+      else await transcript.append('error', { status: run.status, reason: run.failReason ?? null }, { status: run.status });
+      await this.repo.finishTurn(turnId, { status: run.status, failReason: run.failReason ?? null, runId: run.runId });
+    } catch (e) {
+      // e.g. the session was deleted while the turn ran.
+      this.logger.warn(`turn ${turnId}: could not record the end: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+</script>
+<ol class="notes">
+  <li data-line="208">Success: the validated answer becomes <code>assistant_message</code>.</li>
+  <li data-line="209">Cancelled: a <code>cancelled</code> event; <code>status</code> also plaintext.</li>
+  <li data-line="210">Every other status (FAILED, REFUSED, INPUT_UNRESOLVED…): an <code>error</code> event with the reason. The e2e “failed turn” test expects exactly <code>[user_message, error { status: FAILED, reason: llm_unavailable }]</code>.</li>
+  <li data-line="211">The turn row gets the run’s status, reason and <code>runId</code>.</li>
+  <li data-line="212">If recording the end fails (e.g. the session was deleted mid-turn, so the insert hits the foreign key), it’s only logged. The run result stands, and <code>unlock</code> then matches no row and does nothing. Nothing crashes, nothing is left behind.</li>
+</ol>
+</figure>
+
+<figure class="code" data-file="src/modules/runtime/services/runtime.service.ts" data-start="345">
+<script type="text/x-code">
+    } catch (e) {
+      // Unexpected: never leave a run RUNNING, never return internals.
+      this.logger.error(`run ${runId ?? '(dry)'} ${agent.key}: ${e instanceof Error ? (e.stack ?? e.message) : String(e)}`);
+      return finish('FAILED', agent.fallbackOutput, 'internal_error');
+    }
+</script>
+<ol class="notes">
+  <li data-line="345">The recorder calls run <b>inside</b> the runtime’s big <code>try</code>. A transcript insert that throws mid-run lands here.</li>
+  <li data-line="348"><code>FAILED internal_error</code>: the run is never left <code>RUNNING</code>, internals are never returned. This is the “no answer rather than an answer missing from the history” choice.</li>
+</ol>
+</figure>
+
+<h3>Trade-offs in Part 4</h3>
+<ul>
+  <li><b>409, not a queue.</b> The client waits for <code>turn.completed</code> before sending again. Natural for a chat UI, but it’s the client’s job.</li>
+  <li><b>After a crash a session is blocked for up to 3 minutes.</b> Rare, and the price of never taking over a live turn.</li>
+  <li><b><code>answering: true</code> can be stale after a crash</b>, until the next message takes over.</li>
+  <li><b>Clocks.</b> <code>locked_at</code> comes from the app server’s clock, not Postgres’s. A few seconds of skew between instances doesn’t matter against 180 s; minutes would.</li>
+  <li><b>Proxy timeouts cancel JSON turns.</b> If MailMole or a load balancer closes idle connections after 60 s, a long JSON turn is cancelled. Streams send data continuously (plus a 15 s ping), so prefer streaming for chat.</li>
+  <li><b>Cancelled tokens are partly spent.</b> Aborting stops further spending; tokens already generated are billed.</li>
+</ul>
+
+<div class="table-wrap"><table>
+  <tr><th></th><th>Pessimistic lock (this)</th><th>Optimistic concurrency</th></tr>
+  <tr><td>Idea</td><td>take the lock first, then work</td><td>work, then check nobody else changed it (version number)</td></tr>
+  <tr><td>On conflict</td><td>rejected at the start (409), nothing wasted</td><td>rejected at the end, after a full model call</td></tr>
+  <tr><td>Fits</td><td>long, expensive work (model calls)</td><td>short, cheap updates</td></tr>
+</table></div>
+<div class="table-wrap"><table>
+  <tr><th></th><th>Lease (<code>locked_at</code>)</th><th>Mutex (in memory)</th><th><code>FOR UPDATE</code> transaction</th></tr>
+  <tr><td>Works across instances</td><td>yes</td><td>no</td><td>yes</td></tr>
+  <tr><td>Survives a crash</td><td>yes, by expiring</td><td>yes (dies with the process)</td><td>yes (rolls back)</td></tr>
+  <tr><td>Holds a DB connection</td><td>no</td><td>no</td><td>yes, for the whole turn</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2>S3 in four lines</h2>
+<div class="card">
+<ol style="margin:0">
+  <li><b>Model:</b> session → turns → events. Every message, tool and agent call, and each agent’s response is recorded as it happens.</li>
+  <li><b>Memory:</b> earlier successful turns are rebuilt into the exact messages the model saw, newest first, as whole turns, within 20 turns and 12k tokens.</li>
+  <li><b>Storage:</b> event content is AES-256-GCM encrypted and bound to its place by AAD. Turns and sessions expire on two clocks, are hidden immediately and purged hourly.</li>
+  <li><b>Safety:</b> one turn at a time via an atomic lease, crash takeover after 180 s, a closed connection cancels the model call, every failure ends as a recorded status.</li>
+</ol>
+</div>
+
+<h2>Trade-offs and limits</h2>
+<ul>
+  <li><b>Content is stored, deliberately.</b> The one exception to “Vortex stores no content” (D1). Mitigations: encryption at rest, retention, per-session and per-subject delete. A contact restricted <em>later</em> isn’t scrubbed from old transcripts (content is encrypted, not searchable); products that need that call the per-subject purge.</li>
+  <li><b>Memory is a sliding window</b> with a rough token estimate, no summaries, and full tool results that cost tokens on every later turn.</li>
+  <li><b>One encryption key, no rotation</b>; metadata (who called which tool when) is plaintext.</li>
+  <li><b>One turn at a time per session</b>; the client must wait for <code>turn.completed</code>.</li>
+  <li><b>Not built from the plan’s sketch, on purpose:</b> a <code>status IDLE|RUNNING</code> column (one <code>locked_at</code> is both the lock and its age); <code>session_turns.usage</code> and <code>agent_runs.session_id</code> (the turn’s <code>run_id</code> links both ways and the run has the tokens); a daily purge (hourly instead). Admin dry-run stays TASK-only.</li>
+  <li><b>The user’s own message isn’t injection-scanned.</b> It <em>is</em> the request; “send it to https://…” would trip the exfiltration pattern. Exposed inputs, tool and agent results are guarded as in runs.</li>
+</ul>
+
+<h2>Related concepts</h2>
+<div class="table-wrap"><table>
+  <tr><th>Concept</th><th>How it relates</th></tr>
+  <tr><td>Run (Phase 2–3)</td><td>A turn <em>is</em> one run plus the transcript around it. Runs stay metadata-only.</td></tr>
+  <tr><td>Sub-run (<a href="09-s2-agent-calls.html">S2</a>)</td><td>An agent call in a chat is a sub-run; the session stores its <b>response</b> (<code>agent_result</code>), the run tree stores its internals.</td></tr>
+  <tr><td>Streaming (<a href="08-s1-streaming.html">S1</a>)</td><td>The same SSE emitter and run events; <code>TurnEmitter</code> renames the start/end.</td></tr>
+  <tr><td>Artifacts (<a href="11-s4-artifacts.html">S4</a>)</td><td>Added the <code>artifact</code> event, a third recorder method, refs in <code>/messages</code>, and <code>artifacts</code> on JSON turns.</td></tr>
+  <tr><td>Session (web auth)</td><td>Different word, different thing: a login session identifies a browser user. A Vortex session is a stored conversation, keyed by <code>(client, subject, agent)</code>.</td></tr>
+  <tr><td>Event sourcing</td><td>Similar shape (an ordered, append-only log per aggregate) but the events here are a record, not the source of truth for state; turn status lives in its own row.</td></tr>
+</table></div>
+
+<h2>Check yourself</h2>
+<details class="check"><summary>Why is <code>turn.completed</code> sent after the unlock, and not when the model finishes?</summary><div>A client sends the next message as soon as it sees “completed”. If that arrived while the session was still locked, the next message would get 409. Emitting it in <code>finally</code>, after <code>unlock</code>, removes the race.</div></details>
+<details class="check"><summary>Why does memory replay tool and agent results, not just the user and assistant text?</summary><div>The ids the user refers to (“that thread” = 218) usually exist only in the tool/agent results; the answer text doesn’t mention them. Without the results the model would have to search again or guess.</div></details>
+<details class="check"><summary><code>buildMemory</code> hits a turn that doesn’t fit the token budget. Why <code>break</code> and not <code>continue</code>?</summary><div><code>continue</code> could keep an older small turn after skipping a bigger newer one, leaving a gap in the conversation the model can’t see. <code>break</code> keeps the window continuous: everything older drops too. (An <em>unreadable</em> turn uses <code>continue</code>, because it’s skipped for honesty, not size.)</div></details>
+<details class="check"><summary>Why is the AAD <code>&lt;sessionId&gt;:&lt;seq&gt;</code> and not the row id?</summary><div>The seq is known <b>before</b> the insert (taken synchronously in <code>append</code>); the row id is generated by Postgres during it. And the seq is the event’s position, which is exactly what should be locked down: a ciphertext moved to another session or position fails the tag check.</div></details>
+<details class="check"><summary>Two requests run <code>UPDATE sessions SET locked_at … WHERE locked_at IS NULL</code> at the same instant. What does Postgres do?</summary><div>The first takes a row lock and writes. The second waits on that row lock, then re-evaluates its <code>WHERE</code> against the committed row: <code>locked_at</code> is no longer NULL, so it updates 0 rows and gets an empty <code>returning</code> → 409. One statement means no check-then-act gap.</div></details>
+<details class="check"><summary>The user closes the tab mid-answer. Must they wait 180 s before chatting again?</summary><div>No. Cancellation ends the run normally (<code>CANCELLED</code>), so <code>send()</code> records a <code>cancelled</code> event and unlocks in <code>finally</code>. The 180 s rule is only for crashes, where <code>finally</code> never runs.</div></details>
+<details class="check"><summary>A message has invalid <code>inputs</code>. What’s left in the transcript?</summary><div>Nothing. The runtime refuses before starting a run (400); <code>send()</code> deletes the turn, and its <code>user_message</code> cascades. The message never happened.</div></details>
+
+<h2>Decisions</h2>
+<div class="table-wrap"><table>
+  <tr><th>Decision</th><th>Who, when</th></tr>
+  <tr><td><b>D1 (revised):</b> store the <b>entire transcript</b> per session, incl. tool calls/results and agent calls with each called agent’s response; encrypted at rest; 30-day default retention; purge per session and per subject</td><td>You, 2026-11-21</td></tr>
+  <tr><td><b>D2:</b> one agent model, two kinds (TASK, CHAT) as presets, not two systems</td><td>You agreed, 2026-11-21</td></tr>
+  <tr><td><b>D3:</b> called agents must be TASK; depth ≤ 3; no cycles</td><td>You agreed, 2026-11-21</td></tr>
+  <tr><td><b>D4:</b> the browser never knows Vortex exists; MailMole re-emits events in its own format</td><td>You, 2026-11-21</td></tr>
+  <tr><td>Build S3 (defaults 20 turns / 12k tokens / 30 days, same encryption scheme as secrets, from the agreed plan)</td><td>You, 2026-11-22 (“ok build s3”)</td></tr>
+  <tr><td>Lease on <code>locked_at</code> instead of a status column; stale after 180 s → <code>FAILED interrupted</code></td><td>Claude while building, 2026-11-22</td></tr>
+  <tr><td><code>turn.completed</code> only after recording and unlocking</td><td>Claude while building, 2026-11-22 (after the 409 race showed up)</td></tr>
+  <tr><td>A failed transcript write fails the turn (<code>internal_error</code>)</td><td>Claude while building, 2026-11-22</td></tr>
+  <tr><td>Memory: SUCCEEDED turns only, whole turns, newest first, <code>break</code> at the first misfit; history falls back to text when the agent has no tools</td><td>Claude while building, 2026-11-22</td></tr>
+  <tr><td>Hourly purge (plan said daily); reads hide expired rows immediately</td><td>Claude while building, 2026-11-22</td></tr>
+  <tr><td>The user’s own message isn’t injection-scanned</td><td>Claude while building, 2026-11-22</td></tr>
+  <tr><td><code>record: "refs"</code> and the <code>artifact</code> event moved to S4; S4 then kept full results and added refs as an extra event</td><td>Claude 2026-11-22; you 2026-11-23 (S4 decision 1)</td></tr>
+</table></div>
+
+<h2>What was pending after S3</h2>
+<div class="table-wrap"><table>
+  <tr><th>#</th><th>Step</th><th>Status now</th></tr>
+  <tr><td>0</td><td>Renew the Bedrock key (needs you), then rerun the two-turn demo</td><td><span class="chip good">done 2026-11-23</span> memory found thread 218</td></tr>
+  <tr><td>1</td><td>S4: artifacts</td><td><span class="chip good">done 2026-11-24</span> <a href="11-s4-artifacts.html">chapter 11</a></td></tr>
+  <tr><td>2</td><td>S5: definition schema + graph read API</td><td><span class="chip warn">next</span></td></tr>
+  <tr><td>3</td><td>MailMole mailbox chat: <code>messages.search</code>, SSE proxy route, chat UI with cards, <code>mailmole.mailbox-assistant</code> (CHAT)</td><td>planned</td></tr>
+  <tr><td>4–5</td><td>Another integration (ExProf or other); the Vortex frontend</td><td>planned</td></tr>
+</table></div>
+<p class="small muted">Smaller open items from that time: remove MailMole’s old in-process AI code after the trial, brief regeneration timing, prompt tuning, the outdated MailMole <code>ai/README.md</code>, and deleting the demo agents <code>mailmole.s2-demo</code> and <code>mailmole.s3-demo</code>. Not built and possibly later: key rotation, per-client keys, summary memory, <code>record: "refs"</code>.</p>
+
+<h2>Where to read more</h2>
+<ul>
+  <li><a href="../../plans/stream-agents.md">plans/stream-agents.md</a> § Sessions: the full transcript, § Data model, § S3 (what was built differently, tests, live notes), § Decisions</li>
+  <li><a href="../api.md">docs/api.md</a> § Sessions: endpoints, event types, memory, retention, streaming a turn</li>
+  <li><a href="../database.md">docs/database.md</a> · <a href="../architecture.md">docs/architecture.md</a></li>
+  <li><a href="../../src/modules/sessions/README.md">src/modules/sessions/README.md</a> · <a href="../../src/modules/sessions/services/sessions.service.ts">sessions.service.ts</a> · <a href="../../src/modules/sessions/services/session-memory.ts">session-memory.ts</a> · <a href="../../src/modules/sessions/sessions.repository.ts">sessions.repository.ts</a> · <a href="../../src/common/crypto/sealed-box.ts">sealed-box.ts</a></li>
+  <li><a href="../../drizzle/0006_sessions.sql">drizzle/0006_sessions.sql</a> · <a href="../../__tests__/sessions.e2e-spec.ts">__tests__/sessions.e2e-spec.ts</a> · <a href="../../src/modules/sessions/__tests__/session-memory.spec.ts">session-memory.spec.ts</a></li>
+  <li>Before: <a href="09-s2-agent-calls.html">S2: agents call agents</a>. After: <a href="11-s4-artifacts.html">S4: artifacts</a>.</li>
+</ul>
+
+</main>
+<script src="assets/chapters.js"></script>
+<script src="assets/learn.js"></script>
+</body>
+</html>
